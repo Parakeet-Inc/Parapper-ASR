@@ -180,7 +180,7 @@ def extract_ctc_head(
         head_graph,
         opset_imports=list(model.opset_import),
         ir_version=model.ir_version,
-        producer_name="Parapper-ASR extract_encoder_from_ctc.py",
+        producer_name="Pawrapper-ASR extract_encoder_from_ctc.py",
     )
 
     # Replace the two monolithic boundary names with the public head inputs.

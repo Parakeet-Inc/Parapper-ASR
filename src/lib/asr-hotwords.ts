@@ -6,12 +6,7 @@ export type HotwordValidation = {
   duplicateSurface: boolean;
   duplicateReading: boolean;
   pathCollision: boolean;
-  terminalPrefix: boolean;
   invalidScore: boolean;
-};
-
-type HotwordValidationOptions = {
-  checkTerminalPrefixes?: boolean;
 };
 
 /**
@@ -56,42 +51,13 @@ export const mergeSuggestedHotwordReadings = (
   return merged;
 };
 
-const tokenPath = (value: string) =>
-  Array.from(value)
-    .filter((character) => !/\s/u.test(character))
-    .join("");
-
-const toKatakana = (value: string) =>
-  Array.from(value)
-    .map((character) => {
-      const codePoint = character.codePointAt(0) ?? 0;
-      return codePoint >= 0x3041 && codePoint <= 0x3096
-        ? String.fromCodePoint(codePoint + 0x60)
-        : character;
-    })
-    .join("");
-
-const hotwordTokenPaths = (hotword: AsrHotword) => {
-  const paths = [tokenPath(hotword.surface.trim())];
-  for (const reading of hotword.readings) {
-    const hiragana = tokenPath(normalizeHotwordReading(reading));
-    paths.push(hiragana);
-    const katakana = toKatakana(hiragana);
-    if (katakana !== hiragana) paths.push(katakana);
-  }
-  return [...new Set(paths.filter(Boolean))];
-};
-
 export const validateHotwords = (
   hotwords: AsrHotword[],
-  { checkTerminalPrefixes = true }: HotwordValidationOptions = {},
 ): HotwordValidation[] => {
   const surfaceCounts = new Map<string, number>();
   const readingCounts = new Map<string, number>();
   const surfacePathOwners = new Map<string, Set<string>>();
   const readingPathOwners = new Map<string, Set<string>>();
-  const pathsByRow = hotwords.map(hotwordTokenPaths);
-  const terminalPrefixRows = new Set<number>();
   for (const hotword of hotwords) {
     const surface = hotword.surface.trim();
     surfaceCounts.set(surface, (surfaceCounts.get(surface) ?? 0) + 1);
@@ -112,26 +78,7 @@ export const validateHotwords = (
     }
   }
 
-  if (checkTerminalPrefixes) {
-    for (let left = 0; left < pathsByRow.length; left += 1) {
-      for (let right = left; right < pathsByRow.length; right += 1) {
-        for (const leftPath of pathsByRow[left]) {
-          for (const rightPath of pathsByRow[right]) {
-            if (leftPath === rightPath) continue;
-            if (
-              leftPath.startsWith(rightPath) ||
-              rightPath.startsWith(leftPath)
-            ) {
-              terminalPrefixRows.add(left);
-              terminalPrefixRows.add(right);
-            }
-          }
-        }
-      }
-    }
-  }
-
-  return hotwords.map((hotword, index) => {
+  return hotwords.map((hotword) => {
     const readings = hotword.readings.map((reading) => reading.trim());
     const normalizedReadings = readings
       .map(normalizeHotwordReading)
@@ -162,7 +109,6 @@ export const validateHotwords = (
         ) ||
         hasCrossSurfacePathCollision,
       pathCollision: hasSurfacePathCollision || hasCrossSurfacePathCollision,
-      terminalPrefix: terminalPrefixRows.has(index),
       invalidScore:
         hotword.score !== null &&
         (!Number.isFinite(hotword.score) || hotword.score <= 0),
@@ -170,18 +116,14 @@ export const validateHotwords = (
   });
 };
 
-export const hasInvalidHotwords = (
-  hotwords: AsrHotword[],
-  options: HotwordValidationOptions = {},
-) =>
-  validateHotwords(hotwords, options).some(
+export const hasInvalidHotwords = (hotwords: AsrHotword[]) =>
+  validateHotwords(hotwords).some(
     ({
       emptySurface,
       blankReading,
       duplicateSurface,
       duplicateReading,
       pathCollision,
-      terminalPrefix,
       invalidScore,
     }) =>
       emptySurface ||
@@ -189,7 +131,6 @@ export const hasInvalidHotwords = (
       duplicateSurface ||
       duplicateReading ||
       pathCollision ||
-      terminalPrefix ||
       invalidScore,
   );
 

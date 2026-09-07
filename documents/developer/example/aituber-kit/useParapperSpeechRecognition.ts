@@ -17,6 +17,54 @@ type ParapperMessage = {
   message?: string
 }
 
+// One receiver per connection owns the displayed draft and terminal turn identities.
+export function createParapperTurnReceiver() {
+  const terminalTurns = new Set<string>()
+  let displayedTurn: string | null = null
+  return {
+    receive(message: ParapperMessage): {
+      displayText?: string
+      finalText?: string
+    } {
+      const key =
+        message.turn_session_id !== undefined && message.turn_id !== undefined
+          ? `${message.turn_session_id}:${message.turn_id}`
+          : null
+      if (key && terminalTurns.has(key)) return {}
+
+      if (
+        message.type === 'turn.cancelled' || // Compatibility with older development servers.
+        (message.type === 'turn.final' && !message.text?.trim())
+      ) {
+        // An empty final closes only its own draft; preserve newer or manual input.
+        if (!key) return {}
+        terminalTurns.add(key)
+        if (displayedTurn !== key) return {}
+        displayedTurn = null
+        return { displayText: '' }
+      }
+      if (message.type === 'turn.partial') {
+        displayedTurn = key
+        return { displayText: message.text ?? '' }
+      }
+      if (message.type === 'turn.final') {
+        if (key) terminalTurns.add(key)
+        displayedTurn = key
+        const text = message.text?.trim() ?? ''
+        return { displayText: text, finalText: text || undefined }
+      }
+      return {}
+    },
+    releaseDisplay() {
+      displayedTurn = null
+    },
+    reset() {
+      terminalTurns.clear()
+      displayedTurn = null
+    },
+  }
+}
+
 export function useParapperSpeechRecognition(
   onChatProcessStart: (text: string) => void
 ) {
@@ -28,7 +76,7 @@ export function useParapperSpeechRecognition(
   const audioContextRef = useRef<AudioContext | null>(null)
   const stopTimeoutRef = useRef<number | null>(null)
   const stopSentRef = useRef(false)
-  const deliveredFinalsRef = useRef(new Set<string>())
+  const turnReceiverRef = useRef(createParapperTurnReceiver())
 
   const stopAudio = useCallback(async () => {
     streamRef.current?.getTracks().forEach((track) => track.stop())
@@ -72,7 +120,7 @@ export function useParapperSpeechRecognition(
     websocketRef.current = null
     sessionIdRef.current = null
     stopSentRef.current = false
-    deliveredFinalsRef.current.clear()
+    turnReceiverRef.current.reset()
 
     if (websocket?.readyState === WebSocket.OPEN && sessionId) {
       websocket.send(
@@ -98,7 +146,7 @@ export function useParapperSpeechRecognition(
     sessionIdRef.current = sessionId
     streamRef.current = stream
     stopSentRef.current = false
-    deliveredFinalsRef.current.clear()
+    turnReceiverRef.current.reset()
 
     websocket.onclose = () => {
       if (stopTimeoutRef.current !== null) {
@@ -109,7 +157,7 @@ export function useParapperSpeechRecognition(
         websocketRef.current = null
         sessionIdRef.current = null
         stopSentRef.current = false
-        deliveredFinalsRef.current.clear()
+        turnReceiverRef.current.reset()
       }
       void stopAudio()
     }
@@ -132,20 +180,11 @@ export function useParapperSpeechRecognition(
           if (message.type === 'session.ready') {
             websocket.removeEventListener('close', rejectOnClose)
             resolve()
-          } else if (message.type === 'turn.partial') {
-            setUserMessage(message.text ?? '')
-          } else if (message.type === 'turn.final') {
-            const finalKey =
-              message.turn_session_id !== undefined &&
-              message.turn_id !== undefined
-                ? `${message.turn_session_id}:${message.turn_id}`
-                : null
-            if (finalKey && deliveredFinalsRef.current.has(finalKey)) return
-            if (finalKey) deliveredFinalsRef.current.add(finalKey)
-
-            const text = message.text?.trim() ?? ''
-            setUserMessage(text)
-            if (text) onChatProcessStart(text)
+          } else if (message.type.startsWith('turn.')) {
+            const update = turnReceiverRef.current.receive(message)
+            if (update.displayText !== undefined)
+              setUserMessage(update.displayText)
+            if (update.finalText) onChatProcessStart(update.finalText)
           } else if (message.type === 'session.done') {
             if (stopTimeoutRef.current !== null) {
               clearTimeout(stopTimeoutRef.current)
@@ -219,6 +258,7 @@ export function useParapperSpeechRecognition(
 
   const handleInputChange = useCallback(
     (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+      turnReceiverRef.current.releaseDisplay()
       setUserMessage(event.target.value)
     },
     []
@@ -228,6 +268,7 @@ export function useParapperSpeechRecognition(
     const text = userMessage.trim()
     if (!text) return
     onChatProcessStart(text)
+    turnReceiverRef.current.releaseDisplay()
     setUserMessage('')
   }, [onChatProcessStart, userMessage])
 

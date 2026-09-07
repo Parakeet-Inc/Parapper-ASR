@@ -1,4 +1,4 @@
-//! A small, sherpa-onnx compatible context graph for RNNT hotwords.
+//! A leftmost-longest scoring graph with multiplier-aware surface replacement.
 //!
 //! The graph keeps the score of the currently matched prefix in its state.
 //! `forward` therefore returns a score delta, rather than the absolute score.
@@ -86,7 +86,9 @@ struct Node {
     terminal_paths: Vec<usize>,
     terminal_phrase_score: Option<f32>,
     fail: usize,
-    output: Option<usize>,
+    fallback_score: f32,
+    final_score: f32,
+    tokens: Vec<usize>,
     children: Vec<(usize, usize)>,
     injectable_children: Vec<usize>,
     continuation_tokens: Vec<usize>,
@@ -100,7 +102,9 @@ impl Node {
             terminal_paths: Vec::new(),
             terminal_phrase_score: None,
             fail: 0,
-            output: None,
+            fallback_score: 0.0,
+            final_score: 0.0,
+            tokens: Vec::new(),
             children: Vec::new(),
             injectable_children: Vec::new(),
             continuation_tokens: Vec::new(),
@@ -116,14 +120,16 @@ impl Node {
 
 /// A trie/context graph used to add a fixed bonus to configured token words.
 ///
-/// The state is an index into the graph.  States describe the longest suffix
-/// of the emitted token sequence that is also a hotword prefix.  A completed
-/// hotword returns to the root (the sherpa-onnx non-strict behaviour), so a
-/// following word can start immediately.
+/// The state is an index into a pending trie prefix. Completed prefixes stay
+/// pending while a longer word remains possible. Mismatch and finalization
+/// settle the longest completed word and reconsider its unconsumed suffix.
+/// Surface replacement separately requires a multiplier at least as high as each prefix's;
+/// scoring still applies weaker long words so suppression remains effective.
 #[derive(Debug, Clone)]
 pub struct HotwordContextGraph {
     nodes: Vec<Node>,
     paths: Vec<HotwordTokenPath>,
+    surface_eligible_paths: Vec<bool>,
 }
 
 impl HotwordContextGraph {
@@ -166,8 +172,7 @@ impl HotwordContextGraph {
     ///
     /// # Errors
     ///
-    /// Returns an error for invalid scores, empty paths, ambiguous surfaces,
-    /// or terminal-prefix collisions.
+    /// Returns an error for invalid scores, empty paths, or ambiguous surfaces.
     pub fn from_token_paths(paths: Vec<HotwordTokenPath>, token_score: f32) -> Result<Self> {
         if !token_score.is_finite() || token_score <= 0.0 {
             bail!("hotword token_score must be finite and greater than zero");
@@ -221,30 +226,25 @@ impl HotwordContextGraph {
                 );
             }
         }
-        // In non-strict mode a terminal prefix resets to root immediately,
-        // making the longer phrase unreachable. Reject this ambiguous setup
-        // instead of silently biasing only the shorter surface.
-        for (short_index, short) in paths.iter().enumerate() {
-            if short.surface.is_empty() {
-                continue;
-            }
-            for (long_index, long) in paths.iter().enumerate() {
-                if short_index == long_index || short.tokens.len() >= long.tokens.len() {
-                    continue;
-                }
-                if long.tokens.starts_with(&short.tokens) {
-                    bail!(
-                        "hotword path {:?} is a terminal prefix of {:?}",
-                        short.surface,
-                        long.surface
-                    );
-                }
-            }
-        }
-
+        // A weaker extension cannot replace its stronger prefix's surface.
+        // Keep every path in the scoring graph: a completed weaker long word
+        // must still replace the short word's score, including negative bias.
+        // The surface-only filter also lets the remaining suffix match independently.
+        let surface_eligible_paths = paths
+            .iter()
+            .map(|path| {
+                let multiplier = scoring.effective_multiplier(path.phrase_score);
+                !paths.iter().any(|prefix| {
+                    prefix.tokens.len() < path.tokens.len()
+                        && path.tokens.starts_with(&prefix.tokens)
+                        && scoring.effective_multiplier(prefix.phrase_score) > multiplier
+                })
+            })
+            .collect();
         let mut graph = Self {
             nodes: vec![Node::root()],
             paths,
+            surface_eligible_paths,
         };
         for path_id in 0..graph.paths.len() {
             let path = &graph.paths[path_id];
@@ -265,13 +265,17 @@ impl HotwordContextGraph {
                     next
                 } else {
                     let next = graph.nodes.len();
+                    let mut tokens = graph.nodes[state].tokens.clone();
+                    tokens.push(token);
                     graph.nodes.push(Node {
                         prefix_score,
                         terminal: false,
                         terminal_paths: Vec::new(),
                         terminal_phrase_score: None,
                         fail: 0,
-                        output: None,
+                        fallback_score: 0.0,
+                        final_score: 0.0,
+                        tokens,
                         children: Vec::new(),
                         injectable_children: Vec::new(),
                         continuation_tokens: Vec::new(),
@@ -282,13 +286,13 @@ impl HotwordContextGraph {
             }
             graph.nodes[state].terminal = true;
             graph.nodes[state].terminal_paths.push(path_id);
-            if let Some(score) = scoring.terminal_adjustment(path.phrase_score) {
-                graph.nodes[state].terminal_phrase_score = Some(
-                    graph.nodes[state]
-                        .terminal_phrase_score
-                        .map_or(score, |current| current.max(score)),
-                );
-            }
+            // Keep the completed word's own score, independent of stronger
+            // speculative scores contributed by descendants.
+            let score = scoring.prefix_score(path.phrase_score, path_length, path_length)
+                + scoring
+                    .terminal_adjustment(path.phrase_score)
+                    .unwrap_or(0.0);
+            graph.nodes[state].terminal_phrase_score = Some(score);
         }
         graph.build_failure_links();
         Ok(graph)
@@ -302,40 +306,37 @@ impl HotwordContextGraph {
 
     /// Advances one token and returns `(score_delta, next_state)`.
     ///
-    /// A mismatch rolls back the score of the abandoned prefix and retains a
-    /// matching suffix when one exists.  Completing any configured word is
-    /// non-strict: the state is reset to root after applying that word's
-    /// cumulative score.
+    /// A completed leaf commits immediately. A completed prefix stays pending
+    /// so a longer match replaces its bonus rather than adding another bonus.
     #[must_use]
     pub fn forward(&self, state: usize, token: usize) -> (f32, usize) {
-        let current = &self.nodes[state];
         let mut candidate = state;
-        while candidate != self.root() && self.nodes[candidate].child(token).is_none() {
+        let mut delta = 0.0;
+        loop {
+            if let Some(next) = self.nodes[candidate].child(token) {
+                let node = &self.nodes[next];
+                delta += node.prefix_score - self.nodes[candidate].prefix_score;
+                return (
+                    delta,
+                    if node.terminal && node.children.is_empty() {
+                        0
+                    } else {
+                        next
+                    },
+                );
+            }
+            if candidate == 0 {
+                return (delta, 0);
+            }
+            delta += self.nodes[candidate].fallback_score;
             candidate = self.nodes[candidate].fail;
-        }
-        let next = self.nodes[candidate].child(token).unwrap_or(self.root());
-
-        let next_node = &self.nodes[next];
-        let delta = next_node.prefix_score - current.prefix_score;
-        let matched = next_node.terminal.then_some(next).or(next_node.output);
-        if let Some(matched) = matched {
-            // Match sherpa-onnx's non-strict ASR hotword mode: preserve the
-            // completed word's score, remove any longer unmatched prefix, and
-            // return to root so the next phrase starts independently.
-            let phrase_score = self.nodes[matched].terminal_phrase_score.unwrap_or(0.0);
-            (
-                delta + self.nodes[matched].prefix_score - next_node.prefix_score + phrase_score,
-                self.root(),
-            )
-        } else {
-            (delta, next)
         }
     }
 
-    /// Cancels a partially matched prefix at an utterance boundary.
+    /// Settles completed words and removes speculative bonuses at an utterance boundary.
     #[must_use]
     pub fn finalize(&self, state: usize) -> f32 {
-        -self.nodes[state].prefix_score
+        self.nodes[state].final_score
     }
 
     /// Returns tokens that can continue the prefix represented by `state`.
@@ -354,7 +355,7 @@ impl HotwordContextGraph {
         self.nodes[state].injectable_children.iter().copied()
     }
 
-    /// Finds non-overlapping longest configured paths in a completed token
+    /// Finds non-overlapping longest surface-eligible paths in a completed token
     /// sequence. This is deliberately a post-processing pass: beam state does
     /// not need to carry surface strings or match spans.
     #[must_use]
@@ -368,7 +369,8 @@ impl HotwordContextGraph {
                 .enumerate()
                 .filter_map(|(path_id, path)| {
                     let end = cursor.checked_add(path.tokens.len())?;
-                    (end <= token_ids.len()
+                    (self.surface_eligible_paths[path_id]
+                        && end <= token_ids.len()
                         && token_ids[cursor..end] == path.tokens
                         && !path.surface.is_empty())
                     .then_some((path_id, end))
@@ -395,43 +397,48 @@ impl HotwordContextGraph {
     }
 
     fn build_failure_links(&mut self) {
-        let mut queue = std::collections::VecDeque::new();
-        let root_children: Vec<usize> = self.nodes[self.root()]
-            .children
-            .iter()
-            .map(|&(_, child)| child)
-            .collect();
-        for child in root_children {
-            self.nodes[child].fail = self.root();
-            queue.push_back(child);
-        }
-
-        while let Some(state) = queue.pop_front() {
-            let children = self.nodes[state].children.clone();
-            for (token, child) in children {
-                let mut fallback = self.nodes[state].fail;
-                while fallback != self.root() && self.nodes[fallback].child(token).is_none() {
-                    fallback = self.nodes[fallback].fail;
+        // Increasing depth guarantees that replay only uses already-built
+        // fallback states. All replay work happens once at graph construction;
+        // decoding keeps an integer state and allocates nothing per token.
+        let mut order: Vec<_> = (1..self.nodes.len()).collect();
+        order.sort_by_key(|&state| self.nodes[state].tokens.len());
+        for &state in &order {
+            let tokens = self.nodes[state].tokens.clone();
+            let mut cursor = 0;
+            let mut completed = None;
+            for (index, &token) in tokens.iter().enumerate() {
+                cursor = self.nodes[cursor].child(token).unwrap();
+                if self.nodes[cursor].terminal {
+                    completed =
+                        Some((index + 1, self.nodes[cursor].terminal_phrase_score.unwrap()));
                 }
-                self.nodes[child].fail = self.nodes[fallback].child(token).unwrap_or(self.root());
-                let fail = self.nodes[child].fail;
-                self.nodes[child].output = self.nodes[fail]
-                    .terminal
-                    .then_some(fail)
-                    .or(self.nodes[fail].output);
-                queue.push_back(child);
             }
+            let node = &mut self.nodes[state];
+            if node.terminal {
+                node.prefix_score = node.terminal_phrase_score.unwrap();
+            } else if let Some((_, score)) = completed {
+                node.prefix_score = node.prefix_score.max(score);
+            }
+            let (consumed, committed) = completed.unwrap_or((1, 0.0));
+            let mut delta = committed - self.nodes[state].prefix_score;
+            let mut fallback = 0;
+            for &token in &tokens[consumed..] {
+                let (step, next) = self.forward(fallback, token);
+                delta += step;
+                fallback = next;
+            }
+            self.nodes[state].fail = fallback;
+            self.nodes[state].fallback_score = delta;
+            self.nodes[state].final_score = delta + self.finalize(fallback);
         }
-
-        // A token may continue the current prefix, a failure suffix, or a new
-        // root phrase. Request all of them from compact Gather so acoustic
-        // Top-K cannot hide a configured hotword branch.
+        // Include continuations of every suffix that a mismatch can resume,
+        // as well as root words, for compact Gather candidate injection.
         for state in 0..self.nodes.len() {
             let mut tokens = Vec::new();
             let mut cursor = state;
             loop {
                 tokens.extend(self.nodes[cursor].injectable_children.iter().copied());
-                if cursor == self.root() {
+                if cursor == 0 {
                     break;
                 }
                 cursor = self.nodes[cursor].fail;
@@ -705,7 +712,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_prefix_collision_is_rejected() {
+    fn terminal_prefix_preserves_short_match_and_replaces_it_with_long_match() {
         let paths = vec![
             HotwordTokenPath {
                 tokens: vec![1, 2],
@@ -722,12 +729,211 @@ mod tests {
                 phrase_score: None,
             },
         ];
-        assert!(HotwordContextGraph::from_token_paths(paths, 0.5).is_err());
+        let graph = HotwordContextGraph::from_token_paths(paths, 0.5).unwrap();
+        for (tokens, expected) in [
+            (vec![1, 2], 1.0),
+            (vec![1, 2, 3], 1.5),
+            (vec![1, 2, 9], 1.0),
+            (vec![1], 0.0),
+            (vec![1, 2, 1, 2, 3], 2.5),
+        ] {
+            let mut state = 0;
+            let mut total = 0.0;
+            for token in tokens {
+                let (delta, next) = graph.forward(state, token);
+                total += delta;
+                state = next;
+            }
+            assert!((total + graph.finalize(state) - expected).abs() < 1e-5);
+        }
     }
 
     #[test]
     fn entry_constructor_rejects_empty_surface() {
         assert!(HotwordEntry::new("").is_err());
+    }
+
+    #[test]
+    fn longer_hotword_suppresses_recognition_but_replaces_surface_only_at_equal_or_higher_multiplier()
+     {
+        for (short, long) in [
+            (100.0_f32, 0.1_f32),
+            (10.0, 0.5),
+            (10.0, 2.0),
+            (10.0, 10.0),
+            (10.0, 20.0),
+            (0.5, 0.25),
+            (0.5, 0.5),
+        ] {
+            let paths = [
+                (vec![1, 2], "あみたろ", short),
+                (vec![1, 2, 3, 4], "あみたろう", long),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(
+                |(entry_id, (tokens, surface, multiplier))| HotwordTokenPath {
+                    tokens,
+                    entry_id,
+                    surface: surface.into(),
+                    kind: HotwordPathKind::Reading,
+                    phrase_score: if entry_id == 0 {
+                        None
+                    } else {
+                        Some(multiplier)
+                    },
+                },
+            )
+            .collect();
+            let graph =
+                HotwordContextGraph::from_token_paths_with_phrase_multiplier(paths, short).unwrap();
+            let (_, prefix) = graph.forward(graph.root(), 1);
+            let (_, prefix) = graph.forward(prefix, 2);
+            assert_eq!(
+                graph
+                    .direct_continuation_tokens(prefix)
+                    .any(|token| token == 3),
+                long > 1.0
+            );
+            for tokens in [vec![1, 2, 3, 4], vec![1, 2, 3, 9], vec![1, 2]] {
+                let full_match = tokens == [1, 2, 3, 4] && long >= short;
+                let expected = if tokens == [1, 2, 3, 4] { long } else { short };
+                let mut state = graph.root();
+                let mut score = 0.0;
+                for &token in &tokens {
+                    let (delta, next) = graph.forward(state, token);
+                    score += delta;
+                    state = next;
+                }
+                assert!(
+                    (score + graph.finalize(state) - expected.ln()).abs() < 1e-5,
+                    "short={short}, long={long}, tokens={tokens:?}"
+                );
+                assert_eq!(
+                    graph.find_matches(&tokens),
+                    vec![super::HotwordMatch {
+                        start_token: 0,
+                        end_token: if full_match { 4 } else { 2 },
+                        entry_id: usize::from(full_match),
+                        surface: if full_match {
+                            "あみたろう"
+                        } else {
+                            "あみたろ"
+                        }
+                        .into(),
+                        kind: HotwordPathKind::Reading,
+                    }]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_bonus_matches_non_overlapping_longest_words_after_mismatch_or_eos() {
+        for multiplier in [100.0_f32, 2.0, 0.5] {
+            let paths = [
+                (vec![1, 2], "小春音", 10.0),
+                (vec![1, 2, 3, 4], "小春音アミ", multiplier),
+                (vec![3, 4], "アミ", 5.0),
+                (vec![3], "ア", 2.0),
+                (vec![2, 3], "後続語", 3.0),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(entry_id, (tokens, surface, score))| HotwordTokenPath {
+                tokens,
+                entry_id,
+                surface: surface.into(),
+                kind: HotwordPathKind::Reading,
+                phrase_score: Some(score),
+            })
+            .collect();
+            let graph =
+                HotwordContextGraph::from_token_paths_with_phrase_multiplier(paths, 100.0).unwrap();
+            let (first, state) = graph.forward(0, 1);
+            let (short, state) = graph.forward(state, 2);
+            assert!((first + short - 10.0_f32.ln()).abs() < 1e-5);
+            // Low multipliers remain in the scoring graph, but do not inject
+            // acoustic continuation candidates and cannot replace the short surface.
+            assert_eq!(
+                graph
+                    .direct_continuation_tokens(state)
+                    .any(|token| token == 3),
+                multiplier > 1.0
+            );
+            assert_eq!(
+                graph.find_matches(&[1, 2, 3, 4]),
+                if multiplier >= 10.0 {
+                    vec![super::HotwordMatch {
+                        start_token: 0,
+                        end_token: 4,
+                        entry_id: 1,
+                        surface: "小春音アミ".into(),
+                        kind: HotwordPathKind::Reading,
+                    }]
+                } else {
+                    vec![
+                        super::HotwordMatch {
+                            start_token: 0,
+                            end_token: 2,
+                            entry_id: 0,
+                            surface: "小春音".into(),
+                            kind: HotwordPathKind::Reading,
+                        },
+                        super::HotwordMatch {
+                            start_token: 2,
+                            end_token: 4,
+                            entry_id: 2,
+                            surface: "アミ".into(),
+                            kind: HotwordPathKind::Reading,
+                        },
+                    ]
+                }
+            );
+            // Exhaustive short utterances exercise nested prefixes, adjacent
+            // names, failed longer matches, suffix replay, repeats and unknowns.
+            // A separate batch matcher below is the scoring oracle.
+            for length in 0..=6 {
+                for mut code in 0..5_usize.pow(length) {
+                    let tokens: Vec<_> = (0..length)
+                        .map(|_| {
+                            let token = code % 5 + 1;
+                            code /= 5;
+                            token
+                        })
+                        .collect();
+                    let mut state = 0;
+                    let mut score = 0.0;
+                    for &token in &tokens {
+                        let (delta, next) = graph.forward(state, token);
+                        score += delta;
+                        state = next;
+                    }
+                    // Independent batch oracle: scoring uses the longest token match
+                    // regardless of whether that path can replace the displayed surface.
+                    let mut expected = 0.0;
+                    let mut cursor = 0;
+                    while cursor < tokens.len() {
+                        if let Some(path) = graph
+                            .paths
+                            .iter()
+                            .filter(|path| tokens[cursor..].starts_with(&path.tokens))
+                            .max_by_key(|path| path.tokens.len())
+                        {
+                            expected += path.phrase_score.unwrap().ln();
+                            cursor += path.tokens.len();
+                        } else {
+                            cursor += 1;
+                        }
+                    }
+                    assert!(
+                        (score + graph.finalize(state) - expected).abs() < 1e-4,
+                        "tokens={tokens:?}: actual={}, expected={expected}",
+                        score + graph.finalize(state)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

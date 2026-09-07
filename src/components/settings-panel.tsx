@@ -149,14 +149,12 @@ const tabIconByTab: Record<SettingsNavigationTab, ReactNode> = {
 type SttProfileSelectorProps = {
   profiles: ReturnType<typeof sttProfileListPresentation>;
   value: string;
-  disabled: boolean;
   onChange: (profileId: string) => void;
 };
 
 const SttProfileSelector: React.FC<SttProfileSelectorProps> = ({
   profiles,
   value,
-  disabled,
   onChange,
 }) => {
   const { t } = useTranslation();
@@ -195,7 +193,6 @@ const SttProfileSelector: React.FC<SttProfileSelectorProps> = ({
           </Group>
         );
       }}
-      disabled={disabled}
       allowDeselect={false}
       onChange={(next) => {
         if (next) onChange(next);
@@ -210,7 +207,7 @@ type SttProfileListProps = {
       enabled: boolean;
     }
   >;
-  disabled: boolean;
+  runtimeLocked: boolean;
   onChange: (profileId: string) => void;
   onEnabledChange: (profileId: string, enabled: boolean) => void;
   onDelete: (profileId: string) => void;
@@ -219,7 +216,7 @@ type SttProfileListProps = {
 
 export const SttProfileList: React.FC<SttProfileListProps> = ({
   profiles,
-  disabled,
+  runtimeLocked,
   onChange,
   onEnabledChange,
   onDelete,
@@ -266,7 +263,6 @@ export const SttProfileList: React.FC<SttProfileListProps> = ({
                 aria-selected={selected}
                 variant={selected ? "light" : "subtle"}
                 color={selected ? profileButtonColor : "gray"}
-                disabled={disabled}
                 style={{ flex: 1 }}
                 justify="flex-start"
                 leftSection={
@@ -285,7 +281,7 @@ export const SttProfileList: React.FC<SttProfileListProps> = ({
               <Checkbox
                 aria-label={t("sttProfiles.enabledFor", { name: label })}
                 checked={enabled}
-                disabled={disabled || isLastEnabledProfile}
+                disabled={runtimeLocked || isLastEnabledProfile}
                 style={
                   isLastEnabledProfile
                     ? ({
@@ -318,7 +314,7 @@ export const SttProfileList: React.FC<SttProfileListProps> = ({
                 variant="subtle"
                 color="red"
                 aria-label={t("sttProfiles.deleteFor", { name: label })}
-                disabled={disabled || profiles.length <= 1}
+                disabled={runtimeLocked || profiles.length <= 1}
                 onClick={() => onDelete(id)}
               >
                 <IconDelete />
@@ -330,7 +326,7 @@ export const SttProfileList: React.FC<SttProfileListProps> = ({
       <Button
         variant="light"
         leftSection={<IconAdd />}
-        disabled={disabled}
+        disabled={runtimeLocked}
         onClick={onAdd}
       >
         {t("sttProfiles.add")}
@@ -447,7 +443,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     key: K,
     value: ParapperConfig[K],
   ) => {
-    if (!selectedSttProfile || running) return;
+    if (!selectedSttProfile) return;
     onUpdateSttProfile(selectedSttProfile.id, (profile) =>
       updateSttProfileFromEditorField(profile, key, value),
     );
@@ -468,8 +464,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
       radius="sm"
       p="md"
       style={{
-        flex: settingsOpen ? "0 0 620px" : "0 0 152px",
-        minWidth: settingsOpen ? 620 : 152,
+        flex: settingsOpen ? "0 0 620px" : "0 0 204px",
+        minWidth: settingsOpen ? 620 : 204,
         overflow: "hidden",
         transition: "flex-basis 160ms ease, min-width 160ms ease",
       }}
@@ -501,11 +497,19 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           }}
           orientation="vertical"
           keepMounted={false}
+          styles={{
+            tab: { flexShrink: 0 },
+            tabLabel: { whiteSpace: "normal", overflowWrap: "anywhere" },
+          }}
           style={{ flex: 1, gap: 16, ...zeroMinHeight, overflow: "hidden" }}
         >
           <Tabs.List
             style={{
-              flex: settingsOpen ? "0 0 156px" : "0 0 120px",
+              flex: "0 0 170px",
+              width: 170,
+              minHeight: 0,
+              flexWrap: "nowrap",
+              overflowX: "hidden",
               overflowY: "auto",
             }}
           >
@@ -561,7 +565,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 <Stack gap="md">
                   <SttProfileList
                     profiles={sttProfileList}
-                    disabled={running}
+                    runtimeLocked={running}
                     onChange={onSelectSttProfile}
                     onEnabledChange={(profileId, enabled) => {
                       if (running) return;
@@ -618,7 +622,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   <SttProfileSelector
                     profiles={sttProfileList}
                     value={effectiveSelectedSttProfileId}
-                    disabled={running}
                     onChange={onSelectSttProfile}
                   />
                   <NoiseCancellationSettings
@@ -634,7 +637,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   <SttProfileSelector
                     profiles={sttProfileList}
                     value={effectiveSelectedSttProfileId}
-                    disabled={running}
                     onChange={onSelectSttProfile}
                   />
                   <VadSettings
@@ -650,7 +652,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   <SttProfileSelector
                     profiles={sttProfileList}
                     value={effectiveSelectedSttProfileId}
-                    disabled={running}
                     onChange={onSelectSttProfile}
                   />
                   <AsrSettings

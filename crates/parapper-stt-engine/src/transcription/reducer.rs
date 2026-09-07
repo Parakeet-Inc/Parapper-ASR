@@ -13,13 +13,6 @@ pub enum AsrResultCompletionAfterTranscript {
     CompleteWithoutGrammar,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AsrResultCompletionFailureAction {
-    DecideWithNamo,
-    CompleteWithoutGrammar,
-    KeepOpen,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum AsrResultAction {
     KeepInFlightForMismatchedResult {
@@ -29,16 +22,11 @@ pub enum AsrResultAction {
     DropStaleResult,
     DropUnusableInterim,
     DropUnusableCompletionWithoutDraft,
-    FallbackCompletionWithNamo {
+    FinalizeEmptyTurn {
         turn_id: u64,
+        reason: crate::EmptyFinalReason,
     },
-    FallbackCompletionWithoutGrammar {
-        turn_id: u64,
-    },
-    FallbackCompletionKeepOpen {
-        turn_id: u64,
-    },
-    FallbackRerecognition {
+    RerecognizeUnusableCompletion {
         turn_id: u64,
         purpose: AsrResultRerecognitionPurpose,
     },
@@ -73,7 +61,6 @@ pub struct AsrRequestStaleInput {
 pub struct AsrResultReductionInput {
     pub stale_input: AsrRequestStaleInput,
     pub completion_has_non_empty_draft: bool,
-    pub completion_failure_action: AsrResultCompletionFailureAction,
     pub completion_rerecognition_purpose: Option<AsrResultRerecognitionPurpose>,
     pub pending_rerecognition_purpose: Option<AsrResultRerecognitionPurpose>,
 }
@@ -103,9 +90,18 @@ pub fn reduce_asr_result(
     }
 
     let transcript = match &result.status {
+        AsrResultStatus::Cancelled => return AsrResultAction::DropStaleResult,
         AsrResultStatus::Ok(transcript) if !transcript.text.trim().is_empty() => transcript.clone(),
         AsrResultStatus::Ok(_) | AsrResultStatus::Failed(_) => {
-            return unusable_result_action(request, input);
+            return unusable_result_action(
+                request,
+                input,
+                if matches!(result.status, AsrResultStatus::Failed(_)) {
+                    crate::EmptyFinalReason::AsrError
+                } else {
+                    crate::EmptyFinalReason::EmptyTranscript
+                },
+            );
         }
     };
 
@@ -135,7 +131,7 @@ pub fn reduce_asr_result(
 /// Reduces a result whose request was sent as `New` after its correlation has
 /// already been resolved by an earlier usable result. Both envelopes are
 /// normalized to `Existing` before matching so failed/empty completion results
-/// can still run the normal draft fallback path.
+/// can still run the authoritative final decision path.
 #[must_use]
 pub fn reduce_asr_result_for_resolved_turn(
     result: &AsrResult,
@@ -143,6 +139,12 @@ pub fn reduce_asr_result_for_resolved_turn(
     input: AsrResultReductionInput,
     resolved_turn_id: Option<u64>,
 ) -> AsrResultAction {
+    if !result_matches_in_flight_request(result, request) {
+        return AsrResultAction::KeepInFlightForMismatchedResult {
+            result_request_id: result.request_id,
+            in_flight_request_id: request.request_id,
+        };
+    }
     let Some(turn_id) = resolved_turn_id else {
         return reduce_asr_result(result, request, input);
     };
@@ -155,13 +157,16 @@ pub fn reduce_asr_result_for_resolved_turn(
     let mut resolved_request = request.clone();
     resolved_request.target.turn_target =
         crate::transcription::task::AsrTurnTarget::Existing(crate::TurnId(turn_id));
-    resolved_request.target.turn_id = crate::TurnId(turn_id);
     let mut resolved_result = result.clone();
     resolved_result.target = resolved_request.target.clone();
     reduce_asr_result(&resolved_result, &resolved_request, input)
 }
 
-fn unusable_result_action(request: &AsrRequest, input: AsrResultReductionInput) -> AsrResultAction {
+fn unusable_result_action(
+    request: &AsrRequest,
+    input: AsrResultReductionInput,
+    reason: crate::EmptyFinalReason,
+) -> AsrResultAction {
     if matches!(
         request.target.turn_target,
         crate::transcription::task::AsrTurnTarget::New
@@ -173,31 +178,25 @@ fn unusable_result_action(request: &AsrRequest, input: AsrResultReductionInput) 
             }
         };
     }
-    let turn_id = request.target.turn_id.0;
+    let turn_id = request
+        .target
+        .allocated_turn_id()
+        .expect("resolved result target")
+        .0;
     match request.kind {
         AsrTaskKind::InterimDisplay => AsrResultAction::DropUnusableInterim,
         AsrTaskKind::CompletionCheck => {
             if !input.completion_has_non_empty_draft {
-                return AsrResultAction::DropUnusableCompletionWithoutDraft;
+                return AsrResultAction::FinalizeEmptyTurn { turn_id, reason };
             }
-            match input.completion_failure_action {
-                AsrResultCompletionFailureAction::DecideWithNamo => {
-                    AsrResultAction::FallbackCompletionWithNamo { turn_id }
+            match input.completion_rerecognition_purpose {
+                Some(purpose) => {
+                    AsrResultAction::RerecognizeUnusableCompletion { turn_id, purpose }
                 }
-                AsrResultCompletionFailureAction::CompleteWithoutGrammar => {
-                    AsrResultAction::FallbackCompletionWithoutGrammar { turn_id }
-                }
-                AsrResultCompletionFailureAction::KeepOpen => {
-                    AsrResultAction::FallbackCompletionKeepOpen { turn_id }
-                }
+                None => AsrResultAction::FinalizeEmptyTurn { turn_id, reason },
             }
         }
-        AsrTaskKind::Rerecognition => AsrResultAction::FallbackRerecognition {
-            turn_id,
-            purpose: input
-                .pending_rerecognition_purpose
-                .unwrap_or(AsrResultRerecognitionPurpose::GrammarAfterCompletion),
-        },
+        AsrTaskKind::Rerecognition => AsrResultAction::FinalizeEmptyTurn { turn_id, reason },
     }
 }
 
@@ -301,7 +300,6 @@ mod tests {
                         split_route: None,
                     },
                     completion_has_non_empty_draft: false,
-                    completion_failure_action: AsrResultCompletionFailureAction::KeepOpen,
                     completion_rerecognition_purpose: None,
                     pending_rerecognition_purpose: None,
                 }
@@ -331,6 +329,7 @@ mod tests {
             source_audio: vec![0.0; 10],
             source_vad_results: Vec::new(),
             close_reason: None,
+            queued_at: std::time::Instant::now(),
             created_at_frame: VadFrameIndex(1),
         }
     }

@@ -153,6 +153,8 @@ fn turn_runtime_grammar_boundary_terminal_predicate_end_finalizes_without_namo_d
     assert_eq!(
         *outputs.lock().expect("outputs should be readable"),
         vec![PhraseOutputSnapshot {
+            update_mode: crate::RecognizedTextUpdateMode::Replace,
+
             id: "turn-1-1-0".to_string(),
             text: "述語。".to_string(),
             is_final: true,

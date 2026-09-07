@@ -31,7 +31,7 @@ def semantic_normalize(text: str) -> str:
 
 
 def reading_normalize(text: str) -> str:
-    """Normalize reading text before Kana-CER alignment."""
+    """Normalize a parayomi result before Kana-CER alignment."""
     return diagnostic_normalize(text)
 
 

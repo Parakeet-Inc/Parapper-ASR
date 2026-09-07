@@ -560,11 +560,10 @@ fn running_config_with_runtime_parameters(
         allowed.turn.namo_confidence_threshold = next.turn.namo_confidence_threshold;
         allowed.turn.namo_context_max_tokens = next.turn.namo_context_max_tokens;
         allowed.turn.rerecognize_full_on_complete = next.turn.rerecognize_full_on_complete;
-    } else if stt_profile_runtime_updates_only(previous, next) {
-        // In independent-profile mode, only each lane's live gain/mute may
-        // change while running.  Device/channel and all pipeline settings are
-        // startup-owned, even though the flattened legacy fields above remain
-        // present for compatibility with older config files.
+    } else if previous.stt_profiles.len() == next.stt_profiles.len() {
+        // Each lane consumes these live parameters from its own profile.
+        // Retaining all other fields from the previous snapshot rejects model,
+        // device, identity and topology changes in the final equality check.
         allowed.stt_profiles = previous
             .stt_profiles
             .iter()
@@ -573,6 +572,15 @@ fn running_config_with_runtime_parameters(
                 let mut profile = previous.clone();
                 profile.input.volume_percent = next.input.volume_percent;
                 profile.input.muted = next.input.muted;
+                profile.asr.normalize_input_audio = next.asr.normalize_input_audio;
+                profile.segmentation.vad_threshold = next.segmentation.vad_threshold;
+                profile.segmentation.segment_start_speech_ms =
+                    next.segmentation.segment_start_speech_ms;
+                profile.turn.interim_result_silence_ms = next.turn.interim_result_silence_ms;
+                profile.turn.check_silence_ms = next.turn.check_silence_ms;
+                profile.turn.namo_confidence_threshold = next.turn.namo_confidence_threshold;
+                profile.turn.namo_context_max_tokens = next.turn.namo_context_max_tokens;
+                profile.turn.rerecognize_full_on_complete = next.turn.rerecognize_full_on_complete;
                 profile
             })
             .collect();
@@ -580,32 +588,6 @@ fn running_config_with_runtime_parameters(
     allowed.vrc.clone_from(&next.vrc);
     allowed.debug.clone_from(&next.debug);
     allowed
-}
-
-fn stt_profile_runtime_updates_only(previous: &ParapperConfig, next: &ParapperConfig) -> bool {
-    if previous.stt_profiles.len() != next.stt_profiles.len() {
-        return false;
-    }
-
-    previous
-        .stt_profiles
-        .iter()
-        .zip(&next.stt_profiles)
-        .all(|(previous, next)| {
-            previous.id == next.id
-                && previous.name == next.name
-                && previous.enabled == next.enabled
-                && previous.display_color == next.display_color
-                && previous.input.device_host == next.input.device_host
-                && previous.input.device_id == next.input.device_id
-                && previous.input.device_name == next.input.device_name
-                && previous.input.channel_index == next.input.channel_index
-                && previous.noise_cancellation == next.noise_cancellation
-                && previous.segmentation == next.segmentation
-                && previous.turn == next.turn
-                && previous.asr == next.asr
-                && previous.delivery_profile_id == next.delivery_profile_id
-        })
 }
 
 fn translation_mapping_change_requires_restart(
@@ -907,7 +889,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn running_profile_recognition_allows_only_profile_gain_and_mute_updates() {
+    async fn running_profile_recognition_keeps_gain_and_mute_live_but_rejects_session_changes() {
         type ProfileMutation = fn(&mut ParapperConfig);
 
         let allowed: [(&str, ProfileMutation); 3] = [
@@ -935,8 +917,8 @@ mod tests {
             ("profile noise cancellation", |config| {
                 config.stt_profiles[0].noise_cancellation.enabled = true;
             }),
-            ("profile VAD", |config| {
-                config.stt_profiles[0].segmentation.vad_threshold = 0.42;
+            ("profile Turn detector", |config| {
+                config.stt_profiles[0].turn.detector = TurnDetector::Namo;
             }),
             ("profile ASR", |config| {
                 config.stt_profiles[0].asr.model = AsrModel::NemoParakeetTdtCtc0_6BJa35000Int8;
@@ -981,6 +963,67 @@ mod tests {
             );
             assert_eq!(state.get_config().await, previous, "{name}");
             remove_test_state(state);
+        }
+    }
+
+    #[tokio::test]
+    async fn running_recognition_saves_each_profiles_live_vad_and_turn_parameters() {
+        type ProfileMutation = fn(&mut SttProfileConfig);
+        let changes: &[(&str, ProfileMutation)] = &[
+            ("VAD threshold", |profile| {
+                profile.segmentation.vad_threshold = 0.42;
+            }),
+            ("speech start duration", |profile| {
+                profile.segmentation.segment_start_speech_ms = 192;
+            }),
+            ("interim silence", |profile| {
+                profile.turn.interim_result_silence_ms = 640;
+            }),
+            ("turn silence", |profile| {
+                profile.turn.check_silence_ms = 1280;
+            }),
+            ("Namo confidence", |profile| {
+                profile.turn.namo_confidence_threshold = 0.65;
+            }),
+            ("Namo context", |profile| {
+                profile.turn.namo_context_max_tokens = 128;
+            }),
+            ("final re-recognition", |profile| {
+                profile.turn.rerecognize_full_on_complete =
+                    !profile.turn.rerecognize_full_on_complete;
+            }),
+            ("audio normalization", |profile| {
+                profile.asr.normalize_input_audio = !profile.asr.normalize_input_audio;
+            }),
+        ];
+        for status in [
+            RecognitionStatus::Listening,
+            RecognitionStatus::WaitingForClient,
+            RecognitionStatus::Draining,
+        ] {
+            for index in 0..2 {
+                let previous = profile_config();
+                let state = test_app_state(&previous, status);
+                let mut expected = previous;
+                for (name, mutate) in changes {
+                    mutate(&mut expected.stt_profiles[index]);
+                    let saved = state
+                        .set_config(expected.clone())
+                        .await
+                        .unwrap_or_else(|error| {
+                            panic!("{status:?} profile {index} {name}: {error}")
+                        });
+                    expected = expected.normalized();
+                    assert_eq!(saved, expected, "{name}");
+                    assert_eq!(state.runtime_config_snapshot().unwrap(), expected, "{name}");
+                    assert_eq!(
+                        ParapperConfig::load(&state.config_path).unwrap(),
+                        expected,
+                        "{name}"
+                    );
+                }
+                remove_test_state(state);
+            }
         }
     }
 

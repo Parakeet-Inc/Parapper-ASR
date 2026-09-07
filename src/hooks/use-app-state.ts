@@ -10,6 +10,7 @@ import {
   applyModelDownloadProgress,
   applyModelStatus,
   applyRecognitionStatus,
+  applyVadState,
   initialModelState,
   initialRuntimeState,
   setModelDownloading,
@@ -36,6 +37,10 @@ import {
   normalizeParapperErrorPayload,
   notifyParapperIssue,
 } from "../lib/error";
+import {
+  recognitionSourceRowId,
+  sameRecognitionTurn,
+} from "../lib/recognition-source";
 import { notificationColor } from "../lib/theme";
 import type {
   AudioDeviceInfo,
@@ -109,6 +114,7 @@ export const useAppState = ({
   const [translatedTexts, setTranslatedTexts] = useState<
     TranslationTextEvent[]
   >([]);
+  const cancelledTurnsRef = useRef(new Set<string>());
   const nativeConnectionsDisabled = !capabilities.externalConnectionProbe;
   const notifiedMissingTargetsRef = useRef<Set<ConnectionStateEvent["target"]>>(
     new Set(),
@@ -325,9 +331,20 @@ export const useAppState = ({
           break;
         }
         case "vadStateChanged":
-          setRuntime((current) => ({ ...current, vadState: event.payload }));
+          setRuntime((current) => applyVadState(current, event.payload));
           break;
         case "recognizedTextReceived": {
+          const key = recognitionSourceRowId(event.payload.source);
+          if (cancelledTurnsRef.current.has(key)) break;
+          if (event.payload.is_final && !event.payload.text.trim()) {
+            cancelledTurnsRef.current.add(key);
+            setTranslatedTexts((texts) =>
+              texts.filter(
+                (text) =>
+                  !sameRecognitionTurn(text.source, event.payload.source),
+              ),
+            );
+          }
           const eventConfig = configRef.current;
           setRecognizedTexts((texts) =>
             trimRecognizedTextLog(
@@ -345,6 +362,12 @@ export const useAppState = ({
           break;
         }
         case "translationTextReceived":
+          if (
+            cancelledTurnsRef.current.has(
+              recognitionSourceRowId(event.payload.source),
+            )
+          )
+            break;
           setTranslatedTexts((texts) =>
             upsertTranslatedText(texts, event.payload),
           );

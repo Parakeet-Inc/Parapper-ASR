@@ -30,6 +30,14 @@ pub enum RecognizedTextUpdateMode {
     Replace,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Diagnostic reason for an empty final; never serialized as a wire event.
+pub enum EmptyFinalReason {
+    EmptyTranscript,
+    AsrError,
+    SubmissionFailed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecognizedTextMeta {
     pub id: String,

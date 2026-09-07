@@ -237,7 +237,8 @@ mod tests {
     }
 
     #[test]
-    fn reduce_unusable_result_selects_fallback_action_from_request_kind_and_runtime_state() {
+    fn reduce_unusable_result_selects_cancellation_or_configured_final_pass_from_request_kind_and_runtime_state()
+     {
         let route = RecognitionRoute::from_model(AsrModel::ReazonSpeechK2V2);
         let cases = [
             (
@@ -250,7 +251,10 @@ mod tests {
                 asr_request(AsrTaskKind::CompletionCheck, route, None, 0..10),
                 AsrResultStatus::Failed("failed".to_string()),
                 reduction_input_for(route),
-                AsrResultAction::DropUnusableCompletionWithoutDraft,
+                AsrResultAction::FinalizeEmptyTurn {
+                    turn_id: 1,
+                    reason: crate::EmptyFinalReason::AsrError,
+                },
             ),
             (
                 asr_request(AsrTaskKind::CompletionCheck, route, None, 0..10),
@@ -259,27 +263,41 @@ mod tests {
                     completion_has_non_empty_draft: true,
                     ..reduction_input_for(route)
                 },
-                AsrResultAction::FallbackCompletionWithoutGrammar { turn_id: 1 },
+                AsrResultAction::FinalizeEmptyTurn {
+                    turn_id: 1,
+                    reason: crate::EmptyFinalReason::EmptyTranscript,
+                },
             ),
             (
                 asr_request(AsrTaskKind::CompletionCheck, route, None, 0..10),
-                AsrResultStatus::Failed("namo fallback".to_string()),
+                AsrResultStatus::Failed(
+                    "segment ASR failed before configured final pass".to_string(),
+                ),
                 AsrResultReductionInput {
                     completion_has_non_empty_draft: true,
-                    completion_failure_action: AsrResultCompletionFailureAction::DecideWithNamo,
+                    completion_rerecognition_purpose: Some(
+                        AsrResultRerecognitionPurpose::GrammarAfterCompletion,
+                    ),
                     ..reduction_input_for(route)
                 },
-                AsrResultAction::FallbackCompletionWithNamo { turn_id: 1 },
+                AsrResultAction::RerecognizeUnusableCompletion {
+                    turn_id: 1,
+                    purpose: AsrResultRerecognitionPurpose::GrammarAfterCompletion,
+                },
             ),
             (
                 asr_request(AsrTaskKind::CompletionCheck, route, None, 0..10),
-                AsrResultStatus::Failed("morph fallback".to_string()),
+                AsrResultStatus::Failed(
+                    "completion failure without a later final pass".to_string(),
+                ),
                 AsrResultReductionInput {
                     completion_has_non_empty_draft: true,
-                    completion_failure_action: AsrResultCompletionFailureAction::KeepOpen,
                     ..reduction_input_for(route)
                 },
-                AsrResultAction::FallbackCompletionKeepOpen { turn_id: 1 },
+                AsrResultAction::FinalizeEmptyTurn {
+                    turn_id: 1,
+                    reason: crate::EmptyFinalReason::AsrError,
+                },
             ),
             (
                 asr_request(AsrTaskKind::Rerecognition, route, None, 0..10),
@@ -290,9 +308,9 @@ mod tests {
                     ),
                     ..reduction_input_for(route)
                 },
-                AsrResultAction::FallbackRerecognition {
+                AsrResultAction::FinalizeEmptyTurn {
                     turn_id: 1,
-                    purpose: AsrResultRerecognitionPurpose::TimeoutFinal,
+                    reason: crate::EmptyFinalReason::AsrError,
                 },
             ),
         ];
@@ -332,7 +350,6 @@ mod tests {
                 split_route: None,
             },
             completion_has_non_empty_draft: false,
-            completion_failure_action: AsrResultCompletionFailureAction::CompleteWithoutGrammar,
             completion_rerecognition_purpose: None,
             pending_rerecognition_purpose: None,
         }
@@ -366,6 +383,7 @@ mod tests {
             audio,
             vad_results,
             close_reason: Some(SegmentCloseReason::EndSilenceReached),
+            queued_at: std::time::Instant::now(),
             created_at_frame: VadFrameIndex(1),
         }
     }

@@ -27,6 +27,8 @@ pub struct PendingAsrSegment {
     pub source_vad_results: Vec<VadResult>,
     pub reason: SegmentCloseReason,
     pub range: AudioRange,
+    /// Monotonic occurrence time, comparable across source sessions.
+    pub queued_at: std::time::Instant,
     pub created_at_frame: VadFrameIndex,
 }
 
@@ -40,11 +42,6 @@ impl PendingAsrSegment {
                 AsrTaskKind::CompletionCheck
             }
         }
-    }
-
-    #[must_use]
-    pub fn turn_id(&self) -> TurnId {
-        TurnId(self.previous_segment_id.unwrap_or(self.segment_id))
     }
 
     #[must_use]
@@ -71,28 +68,8 @@ pub struct AsrRequestSegmentPlan {
 
 impl AsrRequestSegmentPlan {
     #[must_use]
-    /// Resolves the target turn for this non-empty plan.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the plan contains no pending segments.
-    pub fn target_turn_id(
-        &self,
-        config: &PlannerConfig,
-        open_turn_id: Option<u64>,
-        open_turn_accepts_root_segment: bool,
-    ) -> u64 {
-        let first = self
-            .segments
-            .first()
-            .expect("ASR request plan requires at least one pending segment");
-        if !config.can_connect_interim_after_completion && first.previous_segment_id.is_none() {
-            return first.segment_id;
-        }
-        if first.previous_segment_id.is_none() && !open_turn_accepts_root_segment {
-            return first.segment_id;
-        }
-        open_turn_id.unwrap_or_else(|| first.turn_id().0)
+    pub fn first_segment_id(&self) -> SegmentId {
+        self.first().first_segment_id()
     }
 
     #[must_use]
@@ -152,7 +129,7 @@ impl AsrRequestSegmentPlan {
         self,
         config: &PlannerConfig,
         request_id: AsrRequestId,
-        target_turn_id: u64,
+        turn_target: AsrTurnTarget,
         target_revision: u64,
         route_selection: RecognitionRouteSelection,
     ) -> AsrRequest {
@@ -160,8 +137,9 @@ impl AsrRequestSegmentPlan {
         let last = self.last();
         let close_reason = first.reason;
         let created_at_frame = first.created_at_frame;
+        let queued_at = first.queued_at;
         let target = AsrTarget::new(
-            TurnId(target_turn_id),
+            turn_target,
             TurnRevision(target_revision),
             first.range.merge(last.range),
             Some(first.first_segment_id()),
@@ -196,6 +174,7 @@ impl AsrRequestSegmentPlan {
             source_audio,
             source_vad_results,
             close_reason: Some(close_reason),
+            queued_at,
             created_at_frame,
         }
     }
@@ -230,7 +209,7 @@ pub fn drop_front_interim_segments_covered_by_completion(
             .skip(1)
             .position(|candidate| {
                 candidate.kind() == AsrTaskKind::CompletionCheck
-                    && candidate.turn_id() == front.turn_id()
+                    && candidate.first_segment_id() == front.first_segment_id()
                     && candidate.range.contains(front.range)
             })
             .map(|index_after_front| index_after_front + 1)
@@ -243,7 +222,7 @@ pub fn drop_front_interim_segments_covered_by_completion(
             .expect("covering completion should still be present");
         while pending.front().is_some_and(|candidate| {
             candidate.kind() == AsrTaskKind::InterimDisplay
-                && candidate.turn_id() == covering_completion.turn_id()
+                && candidate.first_segment_id() == covering_completion.first_segment_id()
                 && covering_completion.range.contains(candidate.range)
         }) {
             pending.pop_front();
@@ -256,6 +235,7 @@ pub fn take_next_request_segment_plan(
     config: &PlannerConfig,
     pending: &mut VecDeque<PendingAsrSegment>,
 ) -> Option<AsrRequestSegmentPlan> {
+    coalesce_streaming_deltas(pending);
     let first = pending.pop_front()?;
     let kind = first.kind();
     let mut segments = vec![first];
@@ -271,6 +251,39 @@ pub fn take_next_request_segment_plan(
     }
 
     Some(AsrRequestSegmentPlan { kind, segments })
+}
+
+/// Streaming requests carry delta PCM but cumulative source metadata. Combine
+/// only adjacent deltas of the same stream; never concatenate source snapshots.
+fn coalesce_streaming_deltas(pending: &mut VecDeque<PendingAsrSegment>) {
+    let Some(mut first) = pending.pop_front() else {
+        return;
+    };
+    while first.reason == SegmentCloseReason::InterimChunkReached {
+        let Some(next) = pending.front() else {
+            break;
+        };
+        if next.reason != first.reason
+            || next.segment_id != first.segment_id
+            || next.previous_segment_id != first.previous_segment_id
+            || next.range.start_sample != first.range.start_sample
+            || next
+                .range
+                .end_sample
+                .0
+                .checked_sub(first.range.end_sample.0)
+                != Some(next.audio.len() as u64)
+        {
+            break;
+        }
+        let next = pending.pop_front().expect("checked front");
+        first.audio.extend(next.audio);
+        first.vad_results.extend(next.vad_results);
+        first.source_audio = next.source_audio;
+        first.source_vad_results = next.source_vad_results;
+        first.range = next.range;
+    }
+    pending.push_front(first);
 }
 
 fn take_following_interim_segments(
@@ -368,7 +381,7 @@ mod tests {
         let request = plan.into_request(
             &SEPARATE,
             AsrRequestId(4),
-            7,
+            AsrTurnTarget::Existing(TurnId(7)),
             2,
             RecognitionRouteSelection {
                 route,
@@ -376,7 +389,7 @@ mod tests {
             },
         );
 
-        assert_eq!(request.target.turn_id, TurnId(7));
+        assert_eq!(request.target.allocated_turn_id(), Some(TurnId(7)));
         assert_eq!(request.target.turn_revision, TurnRevision(2));
         assert_eq!(request.source_audio, vec![1.0; 10]);
         assert_eq!(
@@ -406,6 +419,7 @@ mod tests {
             vad_results,
             reason,
             range: AudioRange::new(GlobalSampleIndex(range.start), GlobalSampleIndex(range.end)),
+            queued_at: std::time::Instant::now(),
             created_at_frame: VadFrameIndex(segment_id),
         }
     }

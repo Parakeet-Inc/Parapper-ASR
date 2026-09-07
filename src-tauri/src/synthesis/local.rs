@@ -337,7 +337,12 @@ impl LocalTtsQueue {
             let Some(item) = item else {
                 continue;
             };
-            self.synthesize_item(&mut engine, item);
+            if !crate::delivery::cancellation::is_cancelled(
+                item.handle.as_ref(),
+                &item.request.source_meta,
+            ) {
+                self.synthesize_item(&mut engine, item);
+            }
         }
     }
 
@@ -413,7 +418,12 @@ impl LocalTtsQueue {
                 }
                 state.queue.pop_front().expect("generated TTS item")
             };
-            submit_generated_local_tts_for_playback(item);
+            if !crate::delivery::cancellation::is_cancelled(
+                item.handle.as_ref(),
+                &item.request.source_meta,
+            ) {
+                submit_generated_local_tts_for_playback(item);
+            }
         }
     }
 }

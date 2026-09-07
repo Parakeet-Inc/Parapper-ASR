@@ -119,15 +119,17 @@ fn new_turn_target_allocates_id_only_on_first_usable_result_after_failed_result(
     asr_handle.fail_request(&repeated_request);
     runtime.step();
     assert_eq!(runtime.counters.next_turn_id, 2);
-    assert!(runtime.turn_store.finalized_turns.contains(&1));
-    assert!(
-        outputs
-            .lock()
-            .expect("outputs should be readable")
-            .last()
-            .unwrap()
-            .is_final,
-        "failed completion on a resolved New correlation must finalize the existing draft"
+    assert!(runtime.turn_store.closed_turns.contains(&1));
+    let emitted = outputs.lock().expect("outputs should be readable");
+    let final_output = emitted.last().unwrap();
+    assert_eq!(
+        (
+            final_output.turn_id,
+            final_output.text.as_str(),
+            final_output.is_final
+        ),
+        (1, "", true),
+        "failed completion on a resolved New correlation must finalize the existing draft with empty text"
     );
 }
 
@@ -603,7 +605,7 @@ fn turn_runtime_mismatched_asr_result_keeps_in_flight_request_for_later_match() 
 }
 
 #[test]
-fn turn_runtime_failed_completion_check_falls_back_to_existing_draft_final() {
+fn turn_runtime_failed_completion_check_finalizes_empty_existing_draft() {
     let mut builder = RecognitionSessionTestBuilder::new().turn_detector(TurnDetector::Simple);
     let asr_handle = builder.use_manual_asr();
     let outputs = builder.use_recording_sink();
@@ -642,7 +644,7 @@ fn turn_runtime_failed_completion_check_falls_back_to_existing_draft_final() {
     assert!(runtime.requests.in_flight_request.is_none());
     assert_eq!(
         *outputs.lock().expect("outputs should be readable"),
-        vec![output_snapshot("途中表示。", true, 1, 1)]
+        vec![output_snapshot("", true, 1, 1)]
     );
 }
 
@@ -805,7 +807,7 @@ fn turn_runtime_completion_after_end_silence_emits_final_output() {
 }
 
 #[test]
-fn turn_runtime_failed_timeout_rerecognition_clears_purpose_and_finalizes_existing_draft() {
+fn turn_runtime_failed_timeout_rerecognition_clears_purpose_and_finalizes_empty_without_retry() {
     let mut builder = RecognitionSessionTestBuilder::new()
         .turn_detector(TurnDetector::Namo)
         .vad_interval_ms(32)
@@ -843,14 +845,14 @@ fn turn_runtime_failed_timeout_rerecognition_clears_purpose_and_finalizes_existi
     );
     assert_eq!(
         *outputs.lock().expect("outputs should be readable"),
-        vec![output_snapshot("未確定。", true, 1, 1)],
-        "timeout rerecognition failure should fall back to the existing draft instead of hanging"
+        vec![output_snapshot("", true, 1, 1)],
+        "timeout rerecognition failure must finalize empty instead of confirming interim text"
     );
     assert!(runtime.turn_store.open_turn_id.is_none());
 }
 
 #[test]
-fn turn_runtime_failed_simple_turn_check_rerecognition_finalizes_existing_draft() {
+fn turn_runtime_failed_simple_turn_check_rerecognition_finalizes_empty_existing_draft() {
     let mut builder = RecognitionSessionTestBuilder::new()
         .turn_detector(TurnDetector::Simple)
         .rerecognize_full_on_complete(true);
@@ -887,12 +889,12 @@ fn turn_runtime_failed_simple_turn_check_rerecognition_finalizes_existing_draft(
     assert!(runtime.requests.pending_rerecognition_purpose.is_none());
     assert_eq!(
         *outputs.lock().expect("outputs should be readable"),
-        vec![output_snapshot("簡易確定。", true, 1, 1)]
+        vec![output_snapshot("", true, 1, 1)]
     );
 }
 
 #[test]
-fn turn_runtime_failed_grammar_rerecognition_uses_turn_decision_on_existing_draft() {
+fn turn_runtime_failed_grammar_rerecognition_finalizes_empty_without_turn_decision() {
     let mut builder = RecognitionSessionTestBuilder::new().turn_detector(TurnDetector::Namo);
     let asr_handle = builder.use_manual_asr();
     let decision_texts = builder.use_scripted_decisions(vec![TurnDecision {
@@ -930,11 +932,11 @@ fn turn_runtime_failed_grammar_rerecognition_uses_turn_decision_on_existing_draf
         *decision_texts
             .lock()
             .expect("turn decision texts should be readable"),
-        vec!["文法判定".to_string()]
+        Vec::<String>::new()
     );
     assert_eq!(
         *outputs.lock().expect("outputs should be readable"),
-        vec![output_snapshot("文法判定。", true, 1, 1)]
+        vec![output_snapshot("", true, 1, 1)]
     );
 }
 

@@ -232,10 +232,24 @@ fn turn_runtime_timeout_waits_for_in_flight_same_turn_asr_before_final_output() 
             .is_empty(),
         "timeout final must wait for the in-flight ASR that still owns the same open turn"
     );
-    assert_eq!(runtime.turn_store.open_turn_id, Some(1));
+    assert!(runtime.turn_store.open_turn_id.is_none());
+    assert!(runtime.turn_store.frozen_timeout_ranges.contains_key(&1));
 
     asr_handle.complete_request_with_text(&request, "後半");
     runtime.step();
+    runtime.step();
+
+    assert!(
+        outputs
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|output| !output.is_final)
+    );
+    let rerecognition = asr_handle.submitted_requests();
+    assert_eq!(rerecognition.len(), 1);
+    assert_eq!(rerecognition[0].kind, AsrTaskKind::Rerecognition);
+    asr_handle.complete_next_with_text("前半後半。");
     runtime.step();
 
     let outputs = outputs.lock().expect("phrase outputs should be readable");
@@ -298,7 +312,7 @@ fn turn_runtime_simple_turn_check_waits_for_busy_asr_before_finalizing_next_turn
         .clone()
         .expect("older interim request should be produced by runtime dispatch");
     assert_eq!(older_request.kind, AsrTaskKind::InterimDisplay);
-    assert_eq!(older_request.target.turn_id, TurnId(1));
+    assert_eq!(older_request.target.allocated_turn_id(), Some(TurnId(1)));
     assert_eq!(older_request.source_audio, vec![2.0, 2.0]);
 
     runtime_state(&mut runtime)
@@ -329,7 +343,10 @@ fn turn_runtime_simple_turn_check_waits_for_busy_asr_before_finalizing_next_turn
         .in_flight_request
         .clone()
         .expect("second turn check should dispatch after older ASR finishes");
-    assert_eq!(second_turn_rerecognition.target.turn_id, TurnId(2));
+    assert_eq!(
+        second_turn_rerecognition.target.allocated_turn_id(),
+        Some(TurnId(2))
+    );
     asr_handle.complete_request_with_text(&second_turn_rerecognition, "後半");
     runtime.step();
 
@@ -473,4 +490,227 @@ fn turn_runtime_pending_finalization_uses_latest_blocked_turn_to_avoid_orphaning
     );
     assert!(runtime.turn_store.turns.is_empty());
     assert!(runtime.turn_store.open_turn_id.is_none());
+}
+
+#[test]
+fn timeout_during_nemotron_waits_for_parakeet_rerecognition_before_final() {
+    // Post-timeout speech uses the real producer sequence in the integration test.
+    for detector in [
+        TurnDetector::Morph,
+        TurnDetector::Namo,
+        TurnDetector::Simple,
+    ] {
+        let mut builder = RecognitionSessionTestBuilder::new()
+            .turn_detector(detector)
+            .rerecognize_full_on_complete(true)
+            .asr_model(AsrModel::NemoParakeetTdt0_6BV2Int8)
+            .interim_asr_model(AsrModel::NemotronSpeechStreamingEn0_6B320MsInt8)
+            .turn_check_silence_ms(32);
+        let asr_handle = builder.use_manual_asr();
+        let outputs = builder.use_recording_phrase_sink();
+        let (mut runtime, _config) = builder.build();
+        let route = RecognitionRoute::from_model(AsrModel::NemotronSpeechStreamingEn0_6B320MsInt8);
+        let mut request = interim_request_for_turn(1, 1);
+        request.route = route;
+        let mut turn = Turn::new("turn-1-1-0".to_string(), 0);
+        turn.draft_mut().append_recognized_segment(
+            1,
+            None,
+            &[1.0],
+            &[vad(true)],
+            route,
+            "前半".to_string(),
+            0,
+        );
+        let timeout_ticks = runtime.timeout_ticks();
+        runtime_state(&mut runtime)
+            .turn(1, turn)
+            .turn_audio_range(1, 0..1)
+            .open_turn_since(1, 0)
+            .in_flight(request.clone())
+            .next_runtime_tick(timeout_ticks);
+
+        runtime.step();
+
+        assert!(
+            outputs
+                .lock()
+                .expect("phrase outputs should be readable")
+                .is_empty(),
+            "timeout final must wait for the in-flight ASR that still owns the same open turn"
+        );
+        assert!(runtime.turn_store.open_turn_id.is_none());
+
+        asr_handle.complete_request_with_text(&request, "後半");
+        runtime.step();
+        runtime.step();
+
+        assert!(
+            outputs
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|output| !output.is_final),
+            "interim-only Nemotron must never become final while rerecognition is enabled"
+        );
+        let requests = asr_handle.submitted_requests();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| (request.kind, request.route.model))
+                .collect::<Vec<_>>(),
+            vec![(
+                AsrTaskKind::Rerecognition,
+                AsrModel::NemoParakeetTdt0_6BV2Int8
+            )]
+        );
+        asr_handle.complete_next_with_text("Final English text.");
+        runtime.step();
+        runtime.step();
+        let outputs = outputs.lock().unwrap();
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|output| output.is_final)
+                .map(|output| (output.source_asr_model, output.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(AsrModel::NemoParakeetTdt0_6BV2Int8, "Final English text.")]
+        );
+        assert!(runtime.requests.in_flight_request.is_none());
+        assert!(runtime.pending.finalization.is_none());
+    }
+}
+
+#[test]
+fn late_streaming_result_after_rerecognition_must_not_become_deferred_final() {
+    let mut builder = RecognitionSessionTestBuilder::new()
+        .turn_detector(TurnDetector::Morph)
+        .rerecognize_full_on_complete(true)
+        .asr_model(AsrModel::NemoParakeetTdt0_6BV2Int8)
+        .interim_asr_model(AsrModel::NemotronSpeechStreamingEn0_6B320MsInt8)
+        .interim_display(true);
+    let asr = builder.use_manual_asr();
+    let outputs = builder.use_recording_phrase_sink();
+    let (mut runtime, _) = builder.build();
+    let mut turn = Turn::new("turn-1-1-0".into(), 0);
+    turn.draft_mut().append_recognized_segment(
+        1,
+        None,
+        &[1.0],
+        &[vad(true)],
+        RecognitionRoute::from_model(AsrModel::NemotronSpeechStreamingEn0_6B320MsInt8),
+        "Partial".into(),
+        0,
+    );
+    runtime_state(&mut runtime)
+        .turn(1, turn)
+        .turn_audio_range(1, 0..1)
+        .open_turn(1);
+    assert!(runtime.dispatch_rerecognition_for_turn_if_idle(
+        1,
+        crate::turn::RerecognitionPurpose::TimeoutFinal
+    ));
+    runtime_state(&mut runtime).pending_segment(
+        2,
+        Some(1),
+        SegmentCloseReason::InterimChunkReached,
+        1..2,
+    );
+    asr.complete_next_with_text("First complete text.");
+    runtime.step();
+    runtime.step();
+    assert_eq!(
+        asr.submitted_requests()[0].kind,
+        AsrTaskKind::InterimDisplay
+    );
+    asr.complete_next_with_text("Late partial");
+    runtime.step();
+    runtime.step();
+    assert!(
+        outputs
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|output| !output.is_final),
+        "late streaming text must wait for completion-capable ASR instead of inheriting an old finalization"
+    );
+    let requests = asr.submitted_requests();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| (request.kind, request.route.model))
+            .collect::<Vec<_>>(),
+        vec![(
+            AsrTaskKind::Rerecognition,
+            AsrModel::NemoParakeetTdt0_6BV2Int8
+        )]
+    );
+    asr.complete_next_with_text("Complete text including the tail.");
+    runtime.step();
+    runtime.step();
+    assert_eq!(
+        outputs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|output| output.is_final)
+            .map(|output| (output.source_asr_model, output.text.clone()))
+            .collect::<Vec<_>>(),
+        vec![(
+            AsrModel::NemoParakeetTdt0_6BV2Int8,
+            "Complete text including the tail.".into()
+        )]
+    );
+}
+
+#[test]
+fn timeout_waits_for_queued_and_running_segments_correlated_to_an_allocated_turn() {
+    for already_running in [false, true] {
+        let mut builder = RecognitionSessionTestBuilder::new()
+            .turn_detector(TurnDetector::Morph)
+            .rerecognize_full_on_complete(true)
+            .asr_model(AsrModel::NemoParakeetTdt0_6BV2Int8)
+            .interim_asr_model(AsrModel::NemotronSpeechStreamingEn0_6B320MsInt8)
+            .interim_display(true);
+        let asr = builder.use_manual_asr();
+        let outputs = builder.use_recording_phrase_sink();
+        let (mut runtime, _) = builder.build();
+        let mut turn = recognized_turn_with_audio(1, "Streaming English", &[2.0; 2]);
+        turn.draft_mut().route = Some(RecognitionRoute::from_model(
+            AsrModel::NemotronSpeechStreamingEn0_6B320MsInt8,
+        ));
+        runtime_state(&mut runtime)
+            .turn(1, turn)
+            .turn_audio_range(1, 0..2)
+            .open_turn_since(1, 0)
+            .pending_segment(2, None, SegmentCloseReason::EndSilenceReached, 0..2);
+        let source = runtime.source_session().clone();
+        runtime
+            .turn_store
+            .pending_new_turns
+            .insert((source, Some(crate::SegmentId(2))), 1);
+        if already_running {
+            runtime.step();
+        }
+        let timeout = runtime.timeout_ticks();
+        runtime_state(&mut runtime).next_runtime_tick(timeout);
+        runtime.step();
+        assert_eq!(
+            outputs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|output| output.is_final)
+                .count(),
+            0,
+            "queued or running completion belongs to Turn 1 although its Segment ID is 2; running={already_running}",
+        );
+        assert_eq!(
+            asr.submitted_requests()
+                .iter()
+                .map(|request| request.kind)
+                .collect::<Vec<_>>(),
+            vec![AsrTaskKind::CompletionCheck]
+        );
+    }
 }

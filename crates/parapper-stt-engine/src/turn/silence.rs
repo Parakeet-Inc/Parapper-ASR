@@ -47,7 +47,6 @@ pub enum Action {
     RefreshRouteThenDispatchRerecognition {
         turn_id: u64,
         purpose: RerecognitionPurpose,
-        fallback_complete_without_grammar: bool,
     },
     CompleteWithoutGrammar {
         turn_id: u64,
@@ -85,14 +84,12 @@ pub fn action(input: Input) -> Action {
             Action::RefreshRouteThenDispatchRerecognition {
                 turn_id,
                 purpose: RerecognitionPurpose::GrammarAfterCompletion,
-                fallback_complete_without_grammar: false,
             }
         }
         CompletionStrategy::SimpleRerecognizeFull => {
             Action::RefreshRouteThenDispatchRerecognition {
                 turn_id,
                 purpose: RerecognitionPurpose::SimpleTurnCheckFinal,
-                fallback_complete_without_grammar: true,
             }
         }
         CompletionStrategy::CompleteWithoutGrammar => Action::CompleteWithoutGrammar { turn_id },
@@ -173,7 +170,6 @@ mod tests {
                 Action::RefreshRouteThenDispatchRerecognition {
                     turn_id: 3,
                     purpose: RerecognitionPurpose::GrammarAfterCompletion,
-                    fallback_complete_without_grammar: false,
                 },
             ),
         ];

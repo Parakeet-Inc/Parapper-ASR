@@ -1,5 +1,6 @@
 //! Delivery of recognized text and derived side effects to UI and integrations.
 
+pub(crate) mod cancellation;
 pub(crate) mod common;
 mod dispatch;
 pub(crate) mod router;

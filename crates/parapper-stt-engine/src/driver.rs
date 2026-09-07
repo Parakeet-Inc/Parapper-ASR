@@ -90,8 +90,9 @@ impl RecognitionDriver {
             return;
         }
         if let Some(turn_id) = self.runtime.turn_store.open_turn_id {
-            self.runtime
-                .finalize_timeout_turn_after_rerecognition(turn_id);
+            let mut request = crate::runtime::PendingFinalization::new(turn_id);
+            request.reason = crate::runtime::ConfirmationReason::Shutdown;
+            self.runtime.request_confirmation(request);
         }
     }
 
@@ -157,6 +158,7 @@ impl RecognitionDriver {
                     previous_segment_id,
                 } => {
                     self.runtime.pending.turn_check = Some(PendingTurnCheck {
+                        queued_at: std::time::Instant::now(),
                         previous_segment_id,
                         activity_epoch: self.runtime.activity.segment_activity_epoch,
                     });

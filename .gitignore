@@ -15,15 +15,7 @@ dist-web-preview/
 node_modules/
 downloads/
 models/
-artifacts/macos-build/
-artifacts/macos-signing/
-artifacts/local-translation/
-# Upload-ready CAT model folders are generated here and must not enter Git.
-artifacts/local-translation/hf-upload/
-# Dictionary Release inputs and generated assets are verified locally and
-# uploaded separately; keep the binary payloads out of normal Git history.
-artifacts/morph-dictionary-source/
-artifacts/morph-dictionary-release/
+/artifacts/
 scripts/sign-macos-local.sh
 .claude/settings.local.json
 eggs/
@@ -146,10 +138,6 @@ tmp/
 /work/
 /plan/
 /documents/inner/
-/AGENTS.md
-# Local cross-repository evaluation tooling is not part of public releases.
-/diagnostics/python/summarize_jsut_auxiliary_metrics.py
-/diagnostics/python/tests/test_summarize_jsut_auxiliary_metrics.py
 # Local benchmark outputs and experiment worklogs are not release artifacts.
 /diagnostics/baselines/
 /survey/

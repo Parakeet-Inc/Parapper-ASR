@@ -45,4 +45,15 @@ editable spelling-based candidates. The baseline handles common English chunks
 `e`, soft `c`/`g`, intervocalic `s`, consonant codas, and short letter-name
 candidates. It does not split CamelCase, hyphens, or underscore compounds.
 
-These candidates are input assistance, not automatic canonical readings.
+The diagnostic sweep is reproducible with:
+
+```text
+cargo test -p parapper evaluate_spelling_rules_against_sudachi_full_known_readings \
+  --lib -- --ignored --nocapture
+```
+
+Against 60,214 alphabetic Sudachi Full entries, spelling-only Top-1 exact match
+was 19.90%, Top-k exact match was 27.39%, and micro CER was 44.01%. For the
+39,779 entries missing from CMUdict, Top-1 was 19.48%, Top-k was 29.24%, and
+micro CER was 45.72%. These candidates are input assistance, not automatic
+canonical readings.

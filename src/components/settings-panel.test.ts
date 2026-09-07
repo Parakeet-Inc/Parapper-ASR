@@ -1,5 +1,6 @@
 import { MantineProvider } from "@mantine/core";
 import { createElement } from "react";
+import type { ComponentProps } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 
@@ -121,14 +122,39 @@ vi.mock(
   { virtual: true },
 );
 
+// Observe child props while still rendering the real VAD controls and parent handler.
+const observedVad = vi.hoisted(() => ({
+  current: null as ComponentProps<
+    typeof import("./settings/vad-settings").VadSettings
+  > | null,
+}));
+vi.mock("./settings/vad-settings", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("./settings/vad-settings")>();
+  return {
+    ...actual,
+    VadSettings: (props: ComponentProps<typeof actual.VadSettings>) => {
+      observedVad.current = props;
+      return createElement(actual.VadSettings, props);
+    },
+  };
+});
+
+import type { SettingsPanelProps } from "./settings-panel";
+import { effectiveSttProfiles, updateSttProfile } from "../lib/stt-profiles";
 import type { ParapperConfig, SttProfileConfig } from "../lib/types";
 import { AsrSettings } from "./settings/asr-settings";
 import { ConnectionSettings } from "./settings/connection-settings";
 import { ExternalAppSettings } from "./settings/external-app-settings";
+import { SettingsPanel } from "./settings-panel";
 import {
   SttProfileDeleteConfirmationModal,
   SttProfileList,
 } from "./settings-panel";
+import {
+  createMemoryFrontendServices,
+  memoryCapabilities,
+} from "../platform/memory/frontend-services";
 
 describe("STT connection profile list", () => {
   it("places each profile's activation checkbox and delete control after its selector, keeps the final active profile enabled, and puts add below the list", () => {
@@ -153,7 +179,7 @@ describe("STT connection profile list", () => {
               selected: true,
             },
           ],
-          disabled: false,
+          runtimeLocked: false,
           onChange: vi.fn(),
           onEnabledChange: vi.fn(),
           onDelete: vi.fn(),
@@ -440,7 +466,7 @@ describe("STT connection profile list", () => {
               selected: false,
             },
           ],
-          disabled: false,
+          runtimeLocked: false,
           onChange: vi.fn(),
           onEnabledChange: vi.fn(),
           onDelete: vi.fn(),
@@ -495,5 +521,118 @@ describe("STT connection profile list", () => {
 
     expect(positions.every((position) => position >= 0)).toBe(true);
     expect(positions).toEqual([...positions].sort((a, b) => a - b));
+  });
+});
+
+describe("profile editing during recognition", () => {
+  it("keeps profile selection available while addition, deletion and activation stay locked", () => {
+    const markup = renderToStaticMarkup(
+      createElement(
+        MantineProvider,
+        null,
+        createElement(SttProfileList, {
+          profiles: [
+            {
+              id: "a",
+              label: "Alice",
+              color: "blue",
+              enabled: true,
+              selected: true,
+            },
+            {
+              id: "b",
+              label: "Bob",
+              color: "green",
+              enabled: true,
+              selected: false,
+            },
+          ],
+          runtimeLocked: true,
+          onChange: vi.fn(),
+          onEnabledChange: vi.fn(),
+          onDelete: vi.fn(),
+          onAdd: vi.fn(),
+        }),
+      ),
+    );
+    const selectors = markup.match(/<button[^>]*role="option"[^>]*>/g) ?? [];
+    expect(selectors).toHaveLength(2);
+    for (const selector of selectors)
+      expect(selector).not.toContain("disabled");
+    for (const name of ["Alice", "Bob"]) {
+      for (const control of ["enabledFor", "deleteFor"]) {
+        const position = markup.indexOf(
+          `aria-label="sttProfiles.${control}:${name}"`,
+        );
+        expect(position).toBeGreaterThan(-1);
+        const tag = markup.slice(
+          markup.lastIndexOf("<", position),
+          markup.indexOf(">", position),
+        );
+        expect(tag).toContain("disabled");
+      }
+    }
+    const addPosition = markup.lastIndexOf("sttProfiles.add");
+    const addTag = markup.slice(
+      markup.lastIndexOf("<button", addPosition),
+      addPosition,
+    );
+    expect(addTag).toContain("disabled");
+  });
+
+  it("edits the selected profile's live VAD settings without changing its sibling or unlocking the detector", async () => {
+    const config = await createMemoryFrontendServices().config.load();
+    const first = effectiveSttProfiles(config)[0];
+    const profiles = [
+      first,
+      { ...structuredClone(first), id: "second", name: "Second" },
+    ];
+    let edited: ParapperConfig = { ...config, stt_profiles: profiles };
+    const update = vi.fn<
+      Parameters<SettingsPanelProps["onUpdateSttProfile"]>,
+      void
+    >((id, change) => {
+      edited = updateSttProfile(edited, id, change);
+    });
+    // Other tab services are unused: keep the fixture scoped to the VAD tab.
+    const props: Partial<SettingsPanelProps> = {
+      config: edited,
+      capabilities: memoryCapabilities,
+      sttProfiles: profiles,
+      selectedSttProfileId: "second",
+      settingsOpen: true,
+      settingsTab: "vad",
+      running: true,
+      onUpdateSttProfile: update,
+    };
+    const markup = renderToStaticMarkup(
+      createElement(
+        MantineProvider,
+        null,
+        createElement(SettingsPanel, props as SettingsPanelProps),
+      ),
+    );
+    const inputs = markup.match(/<input[^>]*>/g) ?? [];
+    expect
+      .soft(
+        inputs
+          .filter((tag) => tag.includes('aria-haspopup="listbox"'))
+          .map((tag) => tag.includes("disabled")),
+      )
+      .toEqual([false, true]); // Profile selector is open; detector stays fixed for this run.
+    expect(observedVad.current?.config.vad_threshold).toBe(
+      first.segmentation.vad_threshold,
+    );
+    observedVad.current!.onUpdateConfig("vad_threshold", 0.7);
+    observedVad.current!.onUpdateConfig("turn_check_silence_ms", 640);
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(edited.stt_profiles).toEqual([
+      first,
+      {
+        ...profiles[1],
+        segmentation: { ...profiles[1].segmentation, vad_threshold: 0.7 },
+        turn: { ...profiles[1].turn, check_silence_ms: 640 },
+      },
+    ]);
   });
 });

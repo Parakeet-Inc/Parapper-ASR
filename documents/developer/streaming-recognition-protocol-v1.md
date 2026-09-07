@@ -4,6 +4,8 @@
 
 このプロトコルは、AIAvatarKit、AITuberKit、YNC固有のpayloadをRust coreへ持ち込まずに、Parapperの音声認識機能を外部へ公開します。
 
+HTTP出力プロファイルの契約は、別文書の [text_event_v1](text-event-v1.md) を参照してください。
+
 ## 通信方式とendpoint
 
 - WebSocket endpoint: `GET /ws/recognition`
@@ -71,6 +73,12 @@ binary frameはsigned 16-bit little-endian PCMです。空frameと奇数byte長�
 ```json
 {"version":1,"type":"pong","request_id":"ping-1"}
 ```
+
+最終ASRが空文字・エラーになった既存Turnは、同じidentityの`turn.final`（`text: ""`）で終了します。`turn.cancelled`は送信しません。clientは空文字もTurnの確定として扱い、途中表示を消して会話処理には転送しないでください。確定済みTurnは遅延更新で再開せず、ASRの自動再試行も行いません。一度も有効な文字列が得られずTurnが作られていない場合、空のTurnを新規作成して通知することはありません。セッション全体の`session.cancelled`は従来どおりです。
+
+無活動タイムアウトが成立すると、その時点までの対象音声を固定し、確定ASRを待つ間に始まった発話は次のTurnとして扱います。成立前の発話継続は従来どおり同じTurnに属し、タイムアウトの起点を更新します。
+
+`elapsed_ms`はTurn内のASR実行時間（音声前処理を含む）の累計です。共有ワーカーが別ソースを処理している待機時間は含みません。デスクトップのASRログもこの累計を表示します。診断ログの`ASR timing`には要求ごとの`processing_ms`と、初回実行から終了までの実行外時間`worker_wait_ms`を分けて記録します。`worker_wait_ms`には初回実行前のキュー待機は含みません。
 
 `turn.partial`は`turn.final`と同じidentity、`source_asr_model`、言語fieldを持ちますが、`audio_duration_ms`は持ちません。`session_id`はnetwork sessionを識別し、`turn_session_id`はParapper内部の構造化された認識sessionを識別します。同じTurnのrevisionは単調増加します。clientは古いpartialを新しいrevisionで置き換え、`turn.final`を変更不能な確定結果として扱います。
 

@@ -942,6 +942,22 @@ mod tests {
     use super::*;
     use crate::protocol::MAX_AUDIO_FRAME_BYTES;
 
+    #[test]
+    fn empty_final_preserves_the_version_one_final_contract_and_turn_identity() {
+        let mut output = recognized_output(true);
+        output.text.clear();
+        assert_eq!(
+            serde_json::to_value(message_from_output("session", output)).unwrap(),
+            json!({
+                "type": "turn.final", "version": 1, "session_id": "session",
+                "turn_session_id": 7, "turn_id": 3, "revision": 2,
+                "segment_id": 8, "previous_segment_id": 7, "text": "",
+                "source_asr_model": "reazonspeech_k2_v2", "source_language": "ja",
+                "detected_language": null, "audio_duration_ms": 1280, "elapsed_ms": 96
+            })
+        );
+    }
+
     fn start_test_server(
         backend: Arc<dyn RecognitionBackend>,
         api_key: Option<&str>,

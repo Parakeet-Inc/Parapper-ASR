@@ -14,6 +14,7 @@ export type RuntimeState = {
   inputLevelBeforeGain: number;
   inputLevelsBySource: Record<string, InputLevelSnapshot>;
   vadState: VadStateEvent | null;
+  vadStatesBySource: Record<string, VadStateEvent>;
   asrWarning: string | null;
   lastError: ParapperErrorPayload | null;
   oscMuted: boolean | null;
@@ -41,6 +42,7 @@ export const initialRuntimeState: RuntimeState = {
   inputLevelBeforeGain: 0,
   inputLevelsBySource: {},
   vadState: null,
+  vadStatesBySource: {},
   asrWarning: null,
   lastError: null,
   oscMuted: null,
@@ -79,6 +81,8 @@ export const applyRecognitionStatus = (
           inputLevel: 0,
           inputLevelBeforeGain: 0,
           inputLevelsBySource: {},
+          vadState: null,
+          vadStatesBySource: {},
         }
       : null),
   };
@@ -132,3 +136,24 @@ export const setModelDownloading = (
   downloading,
   progress: downloading ? null : state.progress,
 });
+
+export const applyVadState = (
+  state: RuntimeState,
+  event: VadStateEvent,
+): RuntimeState => {
+  const vadStatesBySource = {
+    ...state.vadStatesBySource,
+    [event.source_id ?? ""]: event,
+  };
+  const sources = Object.values(vadStatesBySource);
+  return {
+    ...state,
+    vadStatesBySource,
+    vadState: {
+      state: sources.some((source) => source.state === "speech")
+        ? "speech"
+        : "silence",
+      probability: Math.max(...sources.map((source) => source.probability)),
+    },
+  };
+};

@@ -4,6 +4,7 @@ import {
   applyConnectionAvailability,
   applyInputLevel,
   applyRecognitionStatus,
+  applyVadState,
   initialRuntimeState,
 } from "./reducer";
 
@@ -83,5 +84,61 @@ describe("application runtime reducer", () => {
       inputLevelBeforeGain: 0,
       inputLevelsBySource: {},
     });
+  });
+});
+
+describe("VAD badge across profiles", () => {
+  it.each([
+    ["profile-a", "profile-b"],
+    ["profile-b", "profile-a"],
+  ])(
+    "stays on while %s speaks even when %s repeatedly reports silence",
+    (speaker, other) => {
+      // VAD producers emit one update per processed frame; their updates interleave.
+      const frames = [
+        [speaker, "speech", 0.8, "speech"],
+        [other, "silence", 0.1, "speech"],
+        [other, "silence", 0.2, "speech"],
+        [other, "speech", 0.9, "speech"],
+        [speaker, "silence", 0.1, "speech"],
+        [other, "silence", 0.2, "silence"],
+      ] as const;
+      let runtime = initialRuntimeState;
+      for (const [source_id, state, probability, expected] of frames) {
+        runtime = applyVadState(runtime, { source_id, state, probability });
+        expect(runtime.vadState?.state).toBe(expected);
+      }
+    },
+  );
+
+  it.each(["idle", "waiting_for_client", "stopped", "error"] as const)(
+    "clears stale speech on %s before another profile starts",
+    (status) => {
+      const speaking = applyVadState(initialRuntimeState, {
+        source_id: "old-profile",
+        state: "speech",
+        probability: 0.9,
+      });
+      const reset = applyRecognitionStatus(speaking, status);
+      expect(reset.vadState).toBeNull();
+      const next = applyVadState(applyRecognitionStatus(reset, "listening"), {
+        source_id: "new-profile",
+        state: "silence",
+        probability: 0.1,
+      });
+      expect(next.vadState?.state).toBe("silence");
+    },
+  );
+
+  it("continues to update speech and silence for legacy events without a source", () => {
+    const speech = applyVadState(initialRuntimeState, {
+      state: "speech",
+      probability: 0.9,
+    });
+    expect(speech.vadState?.state).toBe("speech");
+    expect(
+      applyVadState(speech, { state: "silence", probability: 0.1 }).vadState
+        ?.state,
+    ).toBe("silence");
   });
 });

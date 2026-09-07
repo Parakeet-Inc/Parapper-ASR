@@ -28,7 +28,7 @@ pub enum CanonicalWavError {
     },
 }
 
-/// Decodes the canonical PCM contract used by offline ASR evaluation.
+/// Decodes the exact PCM contract emitted by issue #30.
 ///
 /// No resampling, channel mixing, padding, or amplitude normalization occurs;
 /// a non-canonical file fails before reaching inference.

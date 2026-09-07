@@ -146,7 +146,7 @@ export const App: React.FC<{
     update: (
       profile: (typeof sttProfiles)[number],
     ) => (typeof sttProfiles)[number],
-  ) => replaceConfig(updateSttProfile(config, profileId, update));
+  ) => replaceConfig((current) => updateSttProfile(current, profileId, update));
   const addProfile = () => {
     if (runtimeLocked || !selectedProfileId) return;
     const nextConfig = addSttProfile(

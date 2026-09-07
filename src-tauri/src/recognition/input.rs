@@ -902,6 +902,7 @@ struct VadFrame {
 
 struct RecognitionVadStage {
     handle: AppHandle,
+    source_id: Option<SourceId>,
     vad: Box<dyn VadEngine>,
     activity_sender: Option<Sender<RecognitionStreamEvent>>,
     was_speech: bool,
@@ -994,15 +995,28 @@ impl RecognitionVadStage {
         handle: AppHandle,
         config: &ParapperConfig,
         activity_sender: Option<Sender<RecognitionStreamEvent>>,
+        source_id: Option<SourceId>,
     ) -> Result<Self> {
         let vad_path = vad_model_path(&handle)?;
         let vad = OnnxRuntimeSileroVadEngine::new(&vad_path, config.segmentation.vad_threshold)?;
         Ok(Self {
             handle,
+            source_id,
             vad: Box::new(vad),
             activity_sender,
             was_speech: false,
         })
+    }
+
+    fn emit_state(&self, state: VadState, probability: f32) {
+        let _ = self.handle.emit(
+            "parapper://vad-state",
+            VadStateEvent {
+                source_id: self.source_id.clone(),
+                state,
+                probability,
+            },
+        );
     }
 
     fn update_config(&mut self, config: &ParapperConfig) {
@@ -1023,18 +1037,19 @@ impl RecognitionVadStage {
             let _ = sender.send(RecognitionStreamEvent::SpeechStarted);
         }
         self.was_speech = result.is_speech;
-        let _ = self.handle.emit(
-            "parapper://vad-state",
-            VadStateEvent {
-                state,
-                probability: result.probability,
-            },
-        );
+        self.emit_state(state, result.probability);
 
         Ok(VadFrame {
             asr_samples: samples.into_asr_samples(),
             result,
         })
+    }
+}
+
+impl Drop for RecognitionVadStage {
+    fn drop(&mut self) {
+        // Disabled or disconnected profiles must not leave the shared badge active.
+        self.emit_state(VadState::Silence, 0.0);
     }
 }
 
@@ -1049,20 +1064,21 @@ fn build_recognition_startup(
         handle.clone(),
         config,
         source_sample_rate,
-        source_id,
+        source_id.clone(),
     )?;
-    let vad_stage = match RecognitionVadStage::new(handle.clone(), config, activity_sender) {
-        Ok(stage) => stage,
-        Err(err) => {
-            emit_parapper_error(
-                handle,
-                ParapperErrorType::Vad,
-                ErrorSeverity::Fatal,
-                Some(err.to_string()),
-            );
-            return Err(err);
-        }
-    };
+    let vad_stage =
+        match RecognitionVadStage::new(handle.clone(), config, activity_sender, source_id) {
+            Ok(stage) => stage,
+            Err(err) => {
+                emit_parapper_error(
+                    handle,
+                    ParapperErrorType::Vad,
+                    ErrorSeverity::Fatal,
+                    Some(err.to_string()),
+                );
+                return Err(err);
+            }
+        };
     Ok(RecognitionStartup {
         audio_processor,
         vad_stage,
@@ -1422,6 +1438,7 @@ impl<'a> RecognitionOuterLoop<'a> {
     }
 
     fn collect_available_input(&mut self) -> RecognitionLoopStep {
+        self.apply_runtime_config_update();
         self.pending_input.collect_available_from(&self.receiver)
     }
 
@@ -1493,6 +1510,7 @@ impl<'a> RecognitionOuterLoop<'a> {
     }
 
     fn stop_inner(&mut self) -> RecognitionShutdownResult {
+        self.vad_stage = None;
         if let Some(mut driver) = self.driver.take() {
             return driver.shutdown();
         }
@@ -1500,6 +1518,7 @@ impl<'a> RecognitionOuterLoop<'a> {
     }
 
     fn cancel_inner(&mut self) {
+        self.vad_stage = None;
         if let Some(mut driver) = self.driver.take() {
             driver.cancel();
         }
@@ -2073,11 +2092,12 @@ mod tests {
                 handle.clone(),
                 &config,
                 48_000,
-                Some(source_id),
+                Some(source_id.clone()),
             )
             .expect("48 kHz test processor should initialize"),
             vad_stage: Some(RecognitionVadStage {
                 handle: handle.clone(),
+                source_id: Some(source_id),
                 vad: Box::new(RecordingVad {
                     observed: observed_vad_frames,
                 }),
@@ -2371,9 +2391,93 @@ mod tests {
     }
 
     #[test]
+    fn profile_scheduler_applies_live_volume_and_zero_mute_to_each_lane_before_audio() {
+        let handle = crate::recognition::tests::tauri_test_handle();
+        let mut config = ParapperConfig {
+            stt_profiles: vec![
+                stt_profile("a", "A", None, None, 0),
+                stt_profile("b", "B", None, None, 1),
+            ],
+            ..ParapperConfig::default()
+        };
+        let runtime = Arc::new(RuntimeConfigState::new(config.clone()));
+        let mut senders = Vec::new();
+        let mut observations = Vec::new();
+        let sources = ["a", "b"]
+            .into_iter()
+            .map(|id| {
+                let (sender, receiver) = mpsc::channel();
+                let observed = Arc::new(Mutex::new(Vec::new()));
+                let mut source = profile_outer_loop_with_48khz_input(
+                    &handle,
+                    id,
+                    receiver,
+                    runtime.clone(),
+                    observed.clone(),
+                );
+                source.audio_processor = AudioInputProcessor::initialize_for_source(
+                    handle.clone(),
+                    &ParapperConfig::default(),
+                    16_000,
+                    Some(SourceId::from(id)),
+                )
+                .unwrap();
+                senders.push(sender);
+                observations.push(observed);
+                source
+            })
+            .collect();
+        let mut scheduler =
+            RecognitionSourceSchedulerLoop::from_sources(sources, Duration::from_millis(1));
+        // Both lanes remain connected across edits, including mute and recovery.
+        for (volumes, muted, expected) in [
+            ([50, 25], [false, false], [0.5_f32, 0.25]),
+            ([0, 75], [false, false], [0.0, 0.75]),
+            ([80, 50], [false, true], [0.8, 0.0]),
+            ([100, 100], [false, false], [1.0, 1.0]),
+        ] {
+            for index in 0..2 {
+                config.stt_profiles[index].input.volume_percent = volumes[index];
+                config.stt_profiles[index].input.muted = muted[index];
+            }
+            runtime.replace(config.clone());
+            for sender in &senders {
+                sender
+                    .send(InputChunk::with_queue_permit(
+                        vec![1.0; 512],
+                        Arc::new(AtomicUsize::new(512)),
+                    ))
+                    .unwrap();
+            }
+            for _ in 0..2 {
+                scheduler.step_inner_with_sleeper(|_| panic!("queued audio must not sleep"));
+            }
+            for index in 0..2 {
+                let frames = std::mem::take(&mut *observations[index].lock().unwrap());
+                assert_eq!(frames.len(), 1);
+                assert_eq!(frames[0].len(), 512);
+                assert!(
+                    frames[0]
+                        .iter()
+                        .all(|sample| (sample - expected[index]).abs() < 1e-5),
+                    "lane={index}, volumes={volumes:?}, expected={}, first={:?}",
+                    expected[index],
+                    frames[0].first()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn two_48khz_capture_lanes_consume_each_512_sample_packet_without_sleeping_before_vad_frame() {
         let handle = crate::recognition::tests::tauri_test_handle();
-        let config = ParapperConfig::default();
+        let config = ParapperConfig {
+            stt_profiles: vec![
+                stt_profile("motu-in", "In", None, None, 0),
+                stt_profile("motu-out", "Out", None, None, 1),
+            ],
+            ..ParapperConfig::default()
+        };
         let runtime_config = Arc::new(RuntimeConfigState::new(config));
         let (sender_a, receiver_a) = mpsc::channel();
         let (sender_b, receiver_b) = mpsc::channel();
@@ -2945,10 +3049,73 @@ mod tests {
     }
 
     #[test]
+    fn vad_frames_keep_profile_identity_and_release_speech_when_a_profile_is_removed() {
+        use serde_json::json;
+        use tauri::Listener;
+
+        // Replace only model inference; process() still emits the production UI event.
+        struct MarkerVad;
+        impl VadEngine for MarkerVad {
+            fn process(&mut self, samples: &[f32]) -> anyhow::Result<VadResult> {
+                Ok(VadResult {
+                    probability: samples[0],
+                    is_speech: samples[0] > 0.5,
+                })
+            }
+        }
+        let handle = crate::recognition::tests::tauri_test_handle();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let received = Arc::clone(&events);
+        let listener = handle.listen("parapper://vad-state", move |event| {
+            received
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str::<serde_json::Value>(event.payload()).unwrap());
+        });
+        let stage = |id: &str| RecognitionVadStage {
+            handle: handle.clone(),
+            source_id: Some(SourceId::from(id)),
+            vad: Box::new(MarkerVad),
+            activity_sender: None,
+            was_speech: false,
+        };
+        let mut first = stage("profile-a");
+        let mut second = stage("profile-b");
+        first
+            .process(ProcessedAudioChunk::shared(vec![0.75]))
+            .unwrap();
+        second
+            .process(ProcessedAudioChunk::shared(vec![0.25]))
+            .unwrap();
+        second
+            .process(ProcessedAudioChunk::shared(vec![0.75]))
+            .unwrap();
+        // Runtime profile removal drops its stage; other profiles keep running.
+        drop(first);
+        second
+            .process(ProcessedAudioChunk::shared(vec![0.25]))
+            .unwrap();
+        drop(second);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                json!({"source_id": "profile-a", "state": "speech", "probability": 0.75}),
+                json!({"source_id": "profile-b", "state": "silence", "probability": 0.25}),
+                json!({"source_id": "profile-b", "state": "speech", "probability": 0.75}),
+                json!({"source_id": "profile-a", "state": "silence", "probability": 0.0}),
+                json!({"source_id": "profile-b", "state": "silence", "probability": 0.25}),
+                json!({"source_id": "profile-b", "state": "silence", "probability": 0.0}),
+            ]
+        );
+        handle.unlisten(listener);
+    }
+
+    #[test]
     fn vad_stage_decides_on_enhanced_audio_but_forwards_the_aligned_raw_frame_to_asr() {
         let observed = Arc::new(Mutex::new(Vec::new()));
         let mut stage = RecognitionVadStage {
             handle: crate::recognition::tests::tauri_test_handle(),
+            source_id: None,
             vad: Box::new(RecordingVad {
                 observed: observed.clone(),
             }),

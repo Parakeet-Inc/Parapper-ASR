@@ -21,6 +21,13 @@ pub(crate) fn dispatch_recognized_text(
     output: &RecognizedTextOutput,
     route: &crate::config::DeliveryRouteSnapshot,
 ) {
+    if crate::delivery::cancellation::is_cancelled(Some(handle), &output.meta.source) {
+        return;
+    }
+    if output.meta.is_final && output.text.trim().is_empty() {
+        // Close downstream work without changing the legacy final wire event.
+        crate::delivery::cancellation::cancel(handle, &output.meta.source);
+    }
     let elapsed_millis = output.elapsed_millis;
     #[expect(clippy::cast_precision_loss)]
     let audio_seconds = output.phrase.len() as f64 / f64::from(ASR_SAMPLE_RATE);

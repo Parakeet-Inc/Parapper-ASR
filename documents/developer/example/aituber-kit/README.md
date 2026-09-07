@@ -11,7 +11,11 @@ MessageInputContainer
       -> Web Speech API
 ```
 
-[`useParapperSpeechRecognition.ts`](./useParapperSpeechRecognition.ts) は `useBrowserSpeechRecognition` と同じ主要な戻り値を持ち、Web Speech APIの代わりにマイクPCMをParapperへ送ります。Parapperが返した `turn.partial` を入力欄へ表示し、`turn.final`だけを既存の `onChatProcessStart` へ渡します。
+[`useParapperSpeechRecognition.ts`](./useParapperSpeechRecognition.ts) は `useBrowserSpeechRecognition` と同じ主要な戻り値を持ち、Web Speech APIの代わりにマイクPCMをParapperへ送ります。Parapperが返した `turn.partial` を入力欄へ表示し、空でない `turn.final`だけを既存の `onChatProcessStart` へ渡します。
+
+空文字の `turn.final` は、そのTurnの終了として扱い、途中結果が入力欄に残っている場合だけ消去します。チャット処理には渡さず、次のTurnの認識を受け付けます。別のTurnの表示や手入力は保持し、確定済みのTurnに届いた後続の更新は無視します。
+
+現在のParapperは `turn.cancelled` を送信しません。サンプル内の受信処理は、過去の開発版との互換用にのみ残しています。セッション全体の `session.cancelled` は別の通知です。
 
 ## Parapper側の準備（GUI）
 

@@ -295,6 +295,7 @@ export type InputLevelEvent = {
 };
 
 export type VadStateEvent = {
+  source_id?: string | null;
   state: "speech" | "silence";
   probability: number;
 };

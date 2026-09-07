@@ -501,7 +501,7 @@ impl EvalTranscriber for StreamingFileTranscriptionService {
     }
 }
 
-/// Runs a preflighted evaluation manifest one file at a time.
+/// Runs a preflighted issue #30 manifest one file at a time.
 ///
 /// The model session is owned by `service` and reused across every utterance.
 /// Audio buffers are read, verified, inferred, serialized, and dropped in

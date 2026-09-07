@@ -54,6 +54,7 @@ pub(crate) fn emit_recognized_text_event(
             source: output.meta.source().clone(),
             is_final: output.meta.is_final,
             update_mode: output.meta.update_mode,
+
             text: output.text.clone(),
             source_asr_model: output.source_asr_model,
             source_language: output.source_language,

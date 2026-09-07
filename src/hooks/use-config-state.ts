@@ -7,6 +7,10 @@ import {
 } from "../application/config-state/reducer";
 import type { ConfigService } from "../application/frontend-services";
 import { configWithAsrModel } from "../lib/asr-mode";
+import {
+  getParapperErrorMessage,
+  normalizeParapperErrorPayload,
+} from "../lib/error";
 import { notificationColor } from "../lib/theme";
 import type { AsrModel, ParapperConfig } from "../lib/types";
 
@@ -16,11 +20,14 @@ export const useConfigState = (
 ) => {
   const [state, dispatch] = useReducer(configStateReducer, initialConfigState);
   const config = state.current;
+  const latestConfig = useRef(config);
+  latestConfig.current = config;
   const configRef = useRef<ParapperConfig | null>(null);
   const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const saveRevisionRef = useRef(0);
 
   const setConfig = useCallback((nextConfig: ParapperConfig | null) => {
+    latestConfig.current = nextConfig;
     dispatch({ type: "currentReplaced", config: nextConfig });
   }, []);
 
@@ -46,14 +53,16 @@ export const useConfigState = (
   };
 
   const applyConfig = (nextConfig: ParapperConfig) => {
+    latestConfig.current = nextConfig;
     saveRevisionRef.current += 1;
     const revision = saveRevisionRef.current;
     dispatch({ type: "optimisticUpdate", config: nextConfig, revision });
     void saveAppliedConfig(nextConfig, revision).catch((error) => {
       dispatch({ type: "saveFailed", revision });
+      const payload = normalizeParapperErrorPayload(error);
       notifications.show({
         title: t("notifications.configSaveFailed.title"),
-        message: String(error),
+        message: payload.detail || getParapperErrorMessage(payload),
         color: notificationColor.error,
       });
     });
@@ -68,8 +77,14 @@ export const useConfigState = (
     applyConfig(nextConfig);
   };
 
-  const replaceConfig = (nextConfig: ParapperConfig) => {
-    applyConfig(nextConfig);
+  const replaceConfig = (
+    nextConfig: ParapperConfig | ((current: ParapperConfig) => ParapperConfig),
+  ) => {
+    if (typeof nextConfig === "function") {
+      if (latestConfig.current) applyConfig(nextConfig(latestConfig.current));
+    } else {
+      applyConfig(nextConfig);
+    }
   };
 
   const resetConfig = async () => {

@@ -99,6 +99,8 @@ documents\developer\example\aiavatarkit\.venv\Scripts\python.exe `
 
 最後に`{"event": "self_test.pass", ...}`が表示されれば成功です。
 
+self-testは実際のAIAvatarKit受信処理とローカルWebSocketモックを使い、途中結果→空文字final→次の発話→通常finalを確認します。空文字は会話コールバックへ渡らず、次の発話で録音開始が再通知されることを検証します。ASRと実機の音声入力はこの検証に含みません。
+
 ### 実Parapperとのハンドシェイク
 
 標準構成と同じ接続設定でParapperをStartし、

@@ -103,7 +103,7 @@ impl RunnerManifestV1 {
         Ok(manifest)
     }
 
-    /// Checks the fields required before any model is constructed.
+    /// Checks the issue #30 fields required before any model is constructed.
     ///
     /// # Errors
     ///
@@ -263,7 +263,7 @@ mod tests {
             "normalization": {
                 "id": "nvidia_ja_cer",
                 "version": "1",
-                "audit_note": "public reproducibility fixture"
+                "audit_note": "owned by issue 30"
             },
             "audio_format": {
                 "encoding": "pcm_s16le",

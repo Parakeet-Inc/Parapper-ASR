@@ -357,7 +357,7 @@ fn turn_runtime_production_e2e_smoke_accepts_vad_frames_and_shutdowns() {
         .as_ref()
         .expect("production runtime smoke should dispatch ASR work before shutdown");
     assert_eq!(dispatched.kind, AsrTaskKind::CompletionCheck);
-    assert_eq!(dispatched.target.turn_id, TurnId(1));
+    assert_eq!(dispatched.target.allocated_turn_id(), Some(TurnId(1)));
     runtime.shutdown();
     assert!(
         runtime.pending.asr_segments.is_empty(),

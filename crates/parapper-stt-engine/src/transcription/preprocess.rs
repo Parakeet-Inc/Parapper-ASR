@@ -107,6 +107,22 @@ fn prepare_nemotron_input_audio_with_tail<'a>(
     vad_results: &[VadResult],
     tail: NemotronTailPadding,
 ) -> PreparedAsrInput<'a> {
+    let (start, end) = speech_sample_range(audio.len(), vad_results).unwrap_or((0, audio.len()));
+    prepare_nemotron_audio_for_range(audio, AsrSpeechRangeSamples { start, end }, tail)
+}
+
+pub(crate) fn prepare_nemotron_streaming_bootstrap_for_range(
+    audio: &[f32],
+    speech: AsrSpeechRangeSamples,
+) -> PreparedAsrInput<'_> {
+    prepare_nemotron_audio_for_range(audio, speech, NemotronTailPadding::None)
+}
+
+fn prepare_nemotron_audio_for_range(
+    audio: &[f32],
+    speech: AsrSpeechRangeSamples,
+    tail: NemotronTailPadding,
+) -> PreparedAsrInput<'_> {
     if audio.is_empty() {
         return PreparedAsrInput {
             audio: Cow::Borrowed(audio),
@@ -116,8 +132,8 @@ fn prepare_nemotron_input_audio_with_tail<'a>(
 
     let chunk_samples = samples_for_millis(NEMOTRON_CHUNK_MS);
     let fade_samples = samples_for_millis(NEMOTRON_EDGE_FADE_MS).min(audio.len());
-    let (speech_start, speech_end) =
-        speech_sample_range(audio.len(), vad_results).unwrap_or((0, audio.len()));
+    let speech_start = speech.start.min(audio.len());
+    let speech_end = speech.end.clamp(speech_start, audio.len());
     let speech_len = speech_end.saturating_sub(speech_start);
     let required_prefix =
         fade_samples + alignment_padding_samples(fade_samples + speech_len, chunk_samples);

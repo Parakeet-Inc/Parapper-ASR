@@ -757,8 +757,8 @@ fn input_volume_db_to_gain(volume_db: f32) -> f32 {
 }
 
 fn configured_input_gain(config: &ParapperConfig) -> f32 {
-    // Mute is intentionally distinct from an ordinary 0% gain. It still
-    // advances this source through VAD with silent frames, allowing any active
+    // Explicit mute and a resolved 0% profile both gate the samples. This
+    // advances the source through VAD with silent frames, allowing any active
     // segment to close deterministically while every other source remains
     // scheduled normally.
     if config.input.muted {

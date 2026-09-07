@@ -130,7 +130,7 @@ fn fleurs_matrix_report_persistence_writes_timestamped_and_latest_reports() {
         sequence: 1,
         request_id: 42,
         kind: AsrTaskKind::Rerecognition,
-        turn_id: 7,
+        turn_id: Some(7),
         revision: 3,
         first_segment_id: Some(11),
         last_segment_id: Some(12),
@@ -379,7 +379,7 @@ struct AsrRequestRecord {
     sequence: usize,
     request_id: u64,
     kind: AsrTaskKind,
-    turn_id: u64,
+    turn_id: Option<u64>,
     revision: u64,
     first_segment_id: Option<u64>,
     last_segment_id: Option<u64>,
@@ -478,6 +478,7 @@ impl AsrRequestRunner for ReportingEngineAsrRunner {
             + 1;
         let result = run_engine_asr_request(&self.handle, &self.config, &mut self.asr, &request);
         let (status, text) = match &result.status {
+            AsrResultStatus::Cancelled => ("cancelled".to_string(), String::new()),
             AsrResultStatus::Ok(transcript) => ("ok".to_string(), transcript.text.clone()),
             AsrResultStatus::Failed(reason) => ("failed".to_string(), reason.clone()),
         };
@@ -485,7 +486,7 @@ impl AsrRequestRunner for ReportingEngineAsrRunner {
             sequence,
             request_id: request.request_id.0,
             kind: request.kind,
-            turn_id: request.target.turn_id.0,
+            turn_id: request.target.allocated_turn_id().map(|id| id.0),
             revision: request.target.turn_revision.0,
             first_segment_id: request
                 .target
@@ -917,7 +918,7 @@ fn unique_route_models(records: &[AsrRequestRecord]) -> Vec<AsrModel> {
 #[cfg(feature = "real-asr-tests")]
 fn print_asr_request_record(record: &AsrRequestRecord) {
     println!(
-        "asr[{seq}]: id={id} kind={kind:?} turn={turn} rev={rev} segments={first:?}->{last:?} route={language:?}/{model:?} detected={detected:?} close={close:?} range={start}..{end} audio={audio} ({audio_sec:.2}s) source={source} vad={vad}/{source_vad} hash={hash:016x} elapsed={elapsed}ms status={status} text={text}",
+        "asr[{seq}]: id={id} kind={kind:?} turn={turn:?} rev={rev} segments={first:?}->{last:?} route={language:?}/{model:?} detected={detected:?} close={close:?} range={start}..{end} audio={audio} ({audio_sec:.2}s) source={source} vad={vad}/{source_vad} hash={hash:016x} elapsed={elapsed}ms status={status} text={text}",
         seq = record.sequence,
         id = record.request_id,
         kind = record.kind,
@@ -1237,7 +1238,7 @@ struct AsrRequestJsonRecord {
     sequence: usize,
     request_id: u64,
     kind: String,
-    turn_id: u64,
+    turn_id: Option<u64>,
     revision: u64,
     first_segment_id: Option<u64>,
     last_segment_id: Option<u64>,

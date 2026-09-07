@@ -135,10 +135,13 @@ impl RecognitionDriver {
     fn shutdown_flush_and_drain(&mut self) -> RecognitionShutdownResult {
         self.inner.flush_input();
         let started_at = Instant::now();
-        while self.inner.has_pending_work() {
+        loop {
             self.inner.step();
             if !self.inner.has_pending_work() {
-                break;
+                self.inner.finalize_open_turn_after_drain();
+                if !self.inner.has_pending_work() {
+                    break;
+                }
             }
             if started_at.elapsed() >= SHUTDOWN_DRAIN_TIMEOUT {
                 log::warn!("Timed out while draining recognition shutdown work");
@@ -146,7 +149,6 @@ impl RecognitionDriver {
             }
             thread::sleep(SHUTDOWN_DRAIN_POLL_INTERVAL);
         }
-        self.inner.finalize_open_turn_after_drain();
         RecognitionShutdownResult::Completed
     }
 }

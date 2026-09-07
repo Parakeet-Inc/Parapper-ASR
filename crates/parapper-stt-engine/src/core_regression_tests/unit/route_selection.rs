@@ -36,7 +36,7 @@ fn route_selection_for_namo_root_segment_connected_to_open_turn_uses_open_turn_r
 
     let submitted = asr_handle.submitted_requests();
     assert_eq!(submitted.len(), 1);
-    assert_eq!(submitted[0].target.turn_id, TurnId(1));
+    assert_eq!(submitted[0].target.allocated_turn_id(), Some(TurnId(1)));
     assert_eq!(
         submitted[0].route, open_route,
         "a root segment connected to an open Namo turn must use the open turn route"
@@ -67,7 +67,7 @@ fn namo_streaming_interim_open_turn_does_not_capture_next_root_before_td_continu
         .clone()
         .expect("streaming interim should dispatch before the turn is checked");
     assert_eq!(interim.kind, AsrTaskKind::InterimDisplay);
-    assert_eq!(interim.target.turn_id, TurnId(1));
+    assert_eq!(interim.target.allocated_turn_id(), None);
     asr_handle.complete_request_with_text(&interim, "first draft");
     runtime.step();
 
@@ -92,8 +92,8 @@ fn namo_streaming_interim_open_turn_does_not_capture_next_root_before_td_continu
         .expect("new root segment completion should dispatch");
     assert_eq!(completion.kind, AsrTaskKind::CompletionCheck);
     assert_eq!(
-        completion.target.turn_id,
-        TurnId(2),
+        completion.target.allocated_turn_id(),
+        None,
         "a mere interim display must not make the next root segment attach to the previous turn before TD Continue"
     );
 }
@@ -155,7 +155,7 @@ fn split_asr_completion_uses_primary_model_even_after_interim_draft_route() {
     let submitted = asr_handle.submitted_requests();
     assert_eq!(submitted.len(), 1);
     assert_eq!(submitted[0].kind, AsrTaskKind::CompletionCheck);
-    assert_eq!(submitted[0].target.turn_id, TurnId(1));
+    assert_eq!(submitted[0].target.allocated_turn_id(), Some(TurnId(1)));
     assert_eq!(
         submitted[0].route,
         RecognitionRoute::from_model(AsrModel::ReazonSpeechK2V2),

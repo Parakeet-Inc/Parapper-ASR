@@ -1,7 +1,6 @@
 # NVIDIA NeMo reference contract
 
-This directory records reproducible inputs for checking the direct ONNX Runtime
-ASR implementations.
+This directory freezes the inputs used to judge the direct ONNX Runtime ASR ports.
 For NVIDIA model families, the pinned NVIDIA NeMo Python implementation and model
 revision are normative. The current sherpa-onnx output is a compatibility baseline,
 not the decoder oracle.
@@ -10,8 +9,8 @@ not the decoder oracle.
 
 - `reference-manifest.json`: supported application models, normative model revisions,
   current production artifacts, and oracle priority.
-- `runtime-lock.json`: Rust and native ONNX Runtime versions used by the reference
-  environment.
+- `runtime-lock.json`: Rust and native ONNX Runtime versions that remain fixed during
+  the v0.5 extraction and decoder ports.
 - `fixture.schema.json`: common envelope for algorithm, tensor, audio, and streaming
   reference fixtures.
 - `export_reference.py`: validates the contract and captures pinned NeMo offline
@@ -57,8 +56,8 @@ The command records the audio SHA-256, NeMo commit, model revision, Python packa
 versions, text, token IDs when exposed by NeMo, score, and timestamps. Do not commit
 licensed or personal audio. Commit only fixtures whose audio provenance is documented.
 
-Streaming partial/delta fixtures use a separate export path. The offline command
-does not treat batch transcription as a streaming oracle.
+Streaming partial/delta fixtures are added with the Nemotron port. The offline command
+does not pretend that batch transcription is a streaming oracle.
 
 ## Update rules
 
@@ -66,4 +65,5 @@ does not treat batch transcription as a streaming oracle.
 2. A revision change requires an explicit manifest diff and regenerated fixtures.
 3. NVIDIA Python wins when it disagrees with current sherpa output, unless the pinned
    model cannot be loaded by the pinned NeMo commit; that is a broken reference setup.
-4. ReazonSpeech is outside the NVIDIA oracle and has a separately recorded contract.
+4. ReazonSpeech is outside the NVIDIA oracle. Its contract is recorded separately and
+   is ported after the NVIDIA families.

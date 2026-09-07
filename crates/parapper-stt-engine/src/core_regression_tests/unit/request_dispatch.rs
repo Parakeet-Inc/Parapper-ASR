@@ -13,6 +13,32 @@ impl AsrRequestRunner for RejectingAsrRunner {
 }
 
 #[test]
+fn completion_submission_failure_finalizes_empty_the_existing_draft_instead_of_timeout_retry() {
+    let mut builder = RecognitionSessionTestBuilder::new()
+        .turn_detector(TurnDetector::Simple)
+        .asr_runner(Box::new(RejectingAsrRunner));
+    let outputs = builder.use_recording_phrase_sink();
+    let (mut runtime, _) = builder.build();
+    let turn = recognized_turn_with_vad(1, "Interim", &[1.0], &[vad(true)]);
+    runtime_state(&mut runtime)
+        .turn(1, turn)
+        .open_turn(1)
+        .pending_segment(1, None, SegmentCloseReason::EndSilenceReached, 0..1);
+    runtime.step();
+    assert_eq!(
+        outputs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|output| (output.turn_id, output.text.as_str(), output.is_final))
+            .collect::<Vec<_>>(),
+        vec![(1, "", true)]
+    );
+    assert!(runtime.turn_store.turns.is_empty());
+    assert!(!runtime.has_pending_work());
+}
+
+#[test]
 fn turn_runtime_asr_submit_failure_does_not_occupy_in_flight_slot() {
     let (mut runtime, _config) = RecognitionSessionTestBuilder::new()
         .asr_runner(Box::new(RejectingAsrRunner))
@@ -91,7 +117,7 @@ fn turn_runtime_builds_one_completion_request_with_following_interim_after_max_c
         .take_last_dispatched()
         .expect("Namo should connect completion and following interim into one ASR request");
     assert_eq!(dispatched.kind, AsrTaskKind::CompletionCheck);
-    assert_eq!(dispatched.target.turn_id, TurnId(1));
+    assert_eq!(dispatched.target.allocated_turn_id(), None);
     assert_eq!(dispatched.target.range.start_sample, GlobalSampleIndex(0));
     assert_eq!(dispatched.target.range.end_sample, GlobalSampleIndex(200));
     assert_eq!(dispatched.target.first_segment_id, Some(SegmentId(1)));
@@ -377,8 +403,8 @@ fn turn_runtime_new_root_interim_after_open_simple_turn_is_emitted_as_next_turn(
         .clone()
         .expect("new root interim should dispatch an ASR request");
     assert_eq!(
-        dispatched.target.turn_id,
-        TurnId(2),
+        dispatched.target.allocated_turn_id(),
+        None,
         "a new root segment in Simple mode must not be attached to the previous open turn"
     );
     asr_handle.complete_request_with_text(&dispatched, "次の途中");

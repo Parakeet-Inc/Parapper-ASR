@@ -1,6 +1,5 @@
 import {
   ActionIcon,
-  Alert,
   Button,
   Divider,
   Group,
@@ -23,12 +22,15 @@ import {
   splitHotwordReadings,
   validateHotwords,
 } from "../../lib/asr-hotwords";
-import type { HotwordValidation } from "../../lib/asr-hotwords";
 import type { AsrHotword } from "../../lib/types";
 
 import IconAdd from "~icons/material-symbols/add";
 import IconAutoFixHigh from "~icons/material-symbols/auto-fix-high";
 import IconDelete from "~icons/material-symbols/delete";
+
+type HotwordDraft = Omit<AsrHotword, "score"> & {
+  score: number | string | null;
+};
 
 type AsrHotwordModalProps = {
   opened: boolean;
@@ -60,31 +62,34 @@ export const AsrHotwordModal: React.FC<AsrHotwordModalProps> = ({
   onSuggestReadings,
 }) => {
   const { t } = useTranslation();
-  const [draft, setDraft] = useState<AsrHotword[]>([]);
+  const [draft, setDraft] = useState<HotwordDraft[]>([]);
+  const [saveAttempted, setSaveAttempted] = useState(false);
   const [autofillRows, setAutofillRows] = useState<Set<number>>(new Set());
   const [autofillStatus, setAutofillStatus] = useState<
     Record<number, "empty" | "error" | undefined>
   >({});
-  const [saveValidation, setSaveValidation] = useState<
-    HotwordValidation[] | null
-  >(null);
 
   useEffect(() => {
     if (opened) {
       setDraft(cloneHotwords(hotwords));
+      setSaveAttempted(false);
       setAutofillRows(new Set());
       setAutofillStatus({});
-      setSaveValidation(null);
     }
   }, [opened, hotwords]);
 
-  const editingValidation = validateHotwords(draft, {
-    checkTerminalPrefixes: false,
-  });
-  const validation = saveValidation ?? editingValidation;
+  // Keep NumberInput's editing strings ("0.", "0.0") until persistence.
+  const parsedDraft: AsrHotword[] = draft.map((hotword) => ({
+    ...hotword,
+    score:
+      hotword.score === "" || hotword.score === null
+        ? null
+        : Number(hotword.score),
+  }));
+  const validation = saveAttempted ? validateHotwords(parsedDraft) : [];
   const autofillBusy = autofillRows.size > 0;
-  const updateHotword = (index: number, patch: Partial<AsrHotword>) => {
-    setSaveValidation(null);
+  const updateHotword = (index: number, patch: Partial<HotwordDraft>) => {
+    setSaveAttempted(false);
     setDraft((current) =>
       current.map((hotword, currentIndex) =>
         currentIndex === index ? { ...hotword, ...patch } : hotword,
@@ -92,19 +97,19 @@ export const AsrHotwordModal: React.FC<AsrHotwordModalProps> = ({
     );
   };
   const deleteHotword = (index: number) => {
-    setSaveValidation(null);
+    setSaveAttempted(false);
     setDraft((current) =>
       current.filter((_, currentIndex) => currentIndex !== index),
     );
   };
   const addHotword = () => {
-    setSaveValidation(null);
+    setSaveAttempted(false);
     setDraft((current) => [...current, emptyHotword()]);
   };
   const autofillReadings = async (index: number) => {
     const surface = draft[index]?.surface.trim() ?? "";
     if (!surface || disabled) return;
-    setSaveValidation(null);
+
     setAutofillRows((current) => new Set(current).add(index));
     setAutofillStatus((current) => ({ ...current, [index]: undefined }));
     try {
@@ -113,6 +118,7 @@ export const AsrHotwordModal: React.FC<AsrHotwordModalProps> = ({
         setAutofillStatus((current) => ({ ...current, [index]: "empty" }));
         return;
       }
+      setSaveAttempted(false);
       setDraft((current) =>
         current.map((hotword, currentIndex) =>
           currentIndex === index && hotword.surface.trim() === surface
@@ -185,15 +191,13 @@ export const AsrHotwordModal: React.FC<AsrHotwordModalProps> = ({
                         value={hotword.surface}
                         disabled={disabled}
                         error={
-                          rowValidation.emptySurface
+                          rowValidation?.emptySurface
                             ? t("settings.hotwords.surfaceRequired")
-                            : rowValidation.duplicateSurface
+                            : rowValidation?.duplicateSurface
                               ? t("settings.hotwords.duplicateSurface")
-                              : rowValidation.pathCollision
+                              : rowValidation?.pathCollision
                                 ? t("settings.hotwords.pathCollision")
-                                : rowValidation.terminalPrefix
-                                  ? t("settings.hotwords.terminalPrefix")
-                                  : undefined
+                                : undefined
                         }
                         onChange={(event) => {
                           setAutofillStatus((current) => ({
@@ -221,9 +225,9 @@ export const AsrHotwordModal: React.FC<AsrHotwordModalProps> = ({
                             disabled={disabled}
                             style={{ flex: 1 }}
                             error={
-                              rowValidation.blankReading
+                              rowValidation?.blankReading
                                 ? t("settings.hotwords.blankReading")
-                                : rowValidation.duplicateReading
+                                : rowValidation?.duplicateReading
                                   ? t("settings.hotwords.duplicateReading")
                                   : undefined
                             }
@@ -273,23 +277,20 @@ export const AsrHotwordModal: React.FC<AsrHotwordModalProps> = ({
                         aria-label={t("settings.hotwords.score")}
                         placeholder={t("settings.hotwords.scorePlaceholder")}
                         min={0.001}
+                        clampBehavior="none"
                         step={0.1}
                         decimalScale={3}
                         allowDecimal
                         value={hotword.score ?? ""}
                         disabled={disabled}
                         error={
-                          rowValidation.invalidScore
+                          saveAttempted && rowValidation?.invalidScore
                             ? t("settings.hotwords.invalidScore")
                             : undefined
                         }
                         onChange={(value) =>
                           updateHotword(index, {
-                            score:
-                              typeof value === "number" &&
-                              Number.isFinite(value)
-                                ? value
-                                : null,
+                            score: value,
                           })
                         }
                       />
@@ -315,11 +316,6 @@ export const AsrHotwordModal: React.FC<AsrHotwordModalProps> = ({
             </Table.Tbody>
           </Table>
         </Table.ScrollContainer>
-        {saveValidation?.some(({ terminalPrefix }) => terminalPrefix) ? (
-          <Alert color="yellow" variant="light">
-            {t("settings.hotwords.terminalPrefix")}
-          </Alert>
-        ) : null}
         <Button
           variant="light"
           leftSection={<IconAdd />}
@@ -336,22 +332,12 @@ export const AsrHotwordModal: React.FC<AsrHotwordModalProps> = ({
           <Button
             onClick={() => {
               if (!disabled) {
-                const sanitized = sanitizeHotwords(draft);
-                const nextValidation = validateHotwords(sanitized);
-                if (
-                  nextValidation.some(({ terminalPrefix }) => terminalPrefix)
-                ) {
-                  setSaveValidation(nextValidation);
-                  return;
-                }
-                onSave(sanitized);
+                setSaveAttempted(true);
+                if (hasInvalidHotwords(parsedDraft)) return;
+                onSave(sanitizeHotwords(parsedDraft));
               }
             }}
-            disabled={
-              disabled ||
-              autofillBusy ||
-              hasInvalidHotwords(draft, { checkTerminalPrefixes: false })
-            }
+            disabled={disabled || autofillBusy}
           >
             {t("settings.hotwords.save")}
           </Button>

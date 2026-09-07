@@ -27,9 +27,9 @@ pub use offline::{
     prepare_offline_model_input_audio,
 };
 pub use output::{
-    RecognitionSourceMeta, RecognizedTextMeta, RecognizedTextOutput, RecognizedTextUpdateMode,
-    RecognizedTurn, continuing_turn_text, finalize_turn_text, join_turn_segments,
-    take_next_output_sequence, trim_continuation_marker, turn_event_id,
+    EmptyFinalReason, RecognitionSourceMeta, RecognizedTextMeta, RecognizedTextOutput,
+    RecognizedTextUpdateMode, RecognizedTurn, continuing_turn_text, finalize_turn_text,
+    join_turn_segments, take_next_output_sequence, trim_continuation_marker, turn_event_id,
 };
 pub use segmentation::{
     RecognitionConfig, RecognitionFrame, RecognitionSegmentEngine, SegmentBuilder,

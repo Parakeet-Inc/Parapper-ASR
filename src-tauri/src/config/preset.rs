@@ -4,9 +4,9 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    AsrLanguage, AsrModel, AsrPrecision, LocalTranslationModel, LocalTtsVoice,
-    NoiseCancellationModel, NoiseCancellationTarget, ParapperConfig, SpeechBackend, SpeechMapping,
-    SpeechSourceKind, TranslationBackend, TranslationLanguage, TranslationMapping, TurnDetector,
+    AsrMode, AsrModel, LocalTranslationModel, NeoSendTiming, NoiseCancellationModel,
+    NoiseCancellationTarget, ParapperConfig, TranslationBackend, TranslationLanguage,
+    TranslationMapping, TurnDetector,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,237 +116,207 @@ fn normalized_preset_name(name: String) -> Result<String> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CaptionPreset {
+    Lightweight,
+    Accurate,
+    Streaming,
+    Translation,
+}
+
 fn built_in_config_presets() -> Vec<ConfigPreset> {
-    vec![
-        ConfigPreset {
-            name: "日本語文字起こし シンプル".to_string(),
-            built_in: true,
-            config: japanese_transcription_simple_config(),
-        },
-        ConfigPreset {
-            name: "日本語文字起こし".to_string(),
-            built_in: true,
-            config: japanese_transcription_rich_config(),
-        },
-        ConfigPreset {
-            name: "日→英 翻訳".to_string(),
-            built_in: true,
-            config: japanese_to_english_translation_config(),
-        },
-        ConfigPreset {
-            name: "日→英 翻訳読み上げ".to_string(),
-            built_in: true,
-            config: japanese_to_english_translation_speech_config(),
-        },
-        ConfigPreset {
-            name: "日英⇔英日 翻訳読み上げ".to_string(),
-            built_in: true,
-            config: japanese_english_bidirectional_translation_speech_config(),
-        },
+    use CaptionPreset::{Accurate, Lightweight, Streaming, Translation};
+    use TranslationLanguage::{En, Ja};
+
+    [
+        ("日本語 軽量", Ja, Lightweight),
+        ("日本語 高精度字幕", Ja, Accurate),
+        ("日本語 ストリーミング字幕", Ja, Streaming),
+        ("日本語 → 英語 翻訳字幕", Ja, Translation),
+        ("English · Lightweight", En, Lightweight),
+        ("English · Streaming captions", En, Streaming),
+        ("English → Japanese · Translated captions", En, Translation),
     ]
+    .into_iter()
+    .map(|(name, language, mode)| ConfigPreset {
+        name: name.to_string(),
+        built_in: true,
+        config: caption_config(language, mode),
+    })
+    .collect()
 }
 
-fn japanese_transcription_simple_config() -> ParapperConfig {
-    let mut config = base_japanese_config();
-    config.noise_cancellation.enabled = false;
-    config.turn.detector = TurnDetector::Simple;
-    config.turn.interim_result_enabled = false;
-    config.turn.rerecognize_full_on_complete = false;
-    config.translation.enabled = false;
-    config.translation.mappings = Vec::new();
-    config.speech.mappings = Vec::new();
-    config.normalized()
-}
-
-fn japanese_transcription_rich_config() -> ParapperConfig {
-    base_rich_japanese_config().normalized()
-}
-
-fn japanese_to_english_translation_config() -> ParapperConfig {
-    let mut config = base_rich_japanese_config();
-    config.translation.enabled = true;
-    config.translation.mappings = vec![japanese_to_english_translation_mapping()];
-    config.speech.mappings = Vec::new();
-    config.normalized()
-}
-
-fn japanese_to_english_translation_speech_config() -> ParapperConfig {
-    let mut config = base_rich_japanese_config();
-    config.translation.enabled = true;
-    config.translation.mappings = vec![japanese_to_english_translation_mapping()];
-    config.speech.mappings = vec![supertonic_translation_speech_mapping(
-        "speech-en",
-        "en",
-        LocalTtsVoice::Supertonic2Onnx,
-        "en",
-    )];
-    config.normalized()
-}
-
-fn japanese_to_english_translation_mapping() -> TranslationMapping {
-    TranslationMapping {
-        id: "translate-ja-en".to_string(),
-        source_asr_model: Some(AsrModel::ReazonSpeechK2V2),
-        backend: TranslationBackend::default(),
-        local_model: LocalTranslationModel::default(),
-        source_lang: TranslationLanguage::Ja,
-        target_lang: TranslationLanguage::En,
-    }
-}
-
-fn japanese_english_bidirectional_translation_speech_config() -> ParapperConfig {
-    let mut config = base_rich_japanese_config();
-    config.asr.multilingual_enabled = true;
-    config.asr.enabled_models = vec![
-        AsrModel::ReazonSpeechK2V2,
-        AsrModel::NemoParakeetTdt0_6BV2Int8,
-    ];
-    config.translation.enabled = true;
-    config.translation.mappings = vec![
-        TranslationMapping {
-            id: "translate-ja-en".to_string(),
-            source_asr_model: Some(AsrModel::ReazonSpeechK2V2),
-            backend: TranslationBackend::default(),
-            local_model: LocalTranslationModel::default(),
-            source_lang: TranslationLanguage::Ja,
-            target_lang: TranslationLanguage::En,
-        },
-        TranslationMapping {
-            id: "translate-en-ja".to_string(),
-            source_asr_model: Some(AsrModel::NemoParakeetTdt0_6BV2Int8),
-            backend: TranslationBackend::default(),
-            local_model: LocalTranslationModel::default(),
-            source_lang: TranslationLanguage::En,
-            target_lang: TranslationLanguage::Ja,
-        },
-    ];
-    config.speech.mappings = vec![
-        supertonic_translation_speech_mapping(
-            "speech-en",
-            "en",
-            LocalTtsVoice::Supertonic2Onnx,
-            "en",
-        ),
-        supertonic_translation_speech_mapping(
-            "speech-ja",
-            "ja",
-            LocalTtsVoice::Supertonic3Onnx,
-            "ja",
-        ),
-    ];
-    config.normalized()
-}
-
-fn base_japanese_config() -> ParapperConfig {
+fn caption_config(language: TranslationLanguage, mode: CaptionPreset) -> ParapperConfig {
+    let model = match language {
+        TranslationLanguage::Ja => AsrModel::ReazonSpeechK2V2,
+        TranslationLanguage::En => AsrModel::NemoParakeetTdt0_6BV2Int8,
+    };
+    let lightweight = matches!(mode, CaptionPreset::Lightweight);
     let mut config = ParapperConfig::default();
     config.input.volume_db = 0.0;
-    config.asr.language = AsrLanguage::Japanese;
-    config.asr.model = AsrModel::ReazonSpeechK2V2;
-    config.asr.precision = AsrPrecision::Int8Float32;
+    config.asr.language = model.language();
+    config.asr.model = model;
+    config.asr.precision = model.default_precision();
     config.asr.num_threads = 4;
     config.asr.normalize_input_audio = true;
     config.asr.multilingual_enabled = false;
-    config.asr.enabled_models = vec![AsrModel::ReazonSpeechK2V2];
-    config.turn.detector = TurnDetector::Simple;
-    config.turn.interim_result_enabled = false;
-    config.turn.interim_result_silence_ms = 96;
+    config.asr.enabled_models = vec![model];
+    // Accurate decoding is supported only by the Japanese completion engine.
+    config.asr.mode = if language == TranslationLanguage::Ja
+        && matches!(mode, CaptionPreset::Accurate | CaptionPreset::Translation)
+    {
+        AsrMode::Accurate
+    } else {
+        AsrMode::Fast
+    };
+    config.asr.interim_model = if matches!(mode, CaptionPreset::Streaming) {
+        Some(match language {
+            TranslationLanguage::Ja => AsrModel::Nemotron3_5AsrStreaming0_6B560MsInt8,
+            TranslationLanguage::En => AsrModel::NemotronSpeechStreamingEn0_6B560MsInt8,
+        })
+    } else {
+        None
+    };
+    config.turn.detector = TurnDetector::Morph;
+    config.turn.interim_result_enabled = !lightweight;
+    config.turn.interim_result_silence_ms = if lightweight { 96 } else { 320 };
     config.turn.check_silence_ms = 320;
+    config.turn.rerecognize_full_on_complete = !lightweight;
     config.segmentation.segment_start_speech_ms = 96;
-    config.turn.rerecognize_full_on_complete = false;
-    config.noise_cancellation.enabled = false;
+    config.noise_cancellation.enabled = !lightweight;
     config.noise_cancellation.model = NoiseCancellationModel::UlUnas;
     config.noise_cancellation.target = NoiseCancellationTarget::VadOnly;
-    config.translation.enabled = false;
-    config.translation.mappings = Vec::new();
+    config.translation.enabled = matches!(mode, CaptionPreset::Translation);
+    config.translation.send_timing = NeoSendTiming::Final;
+    config.translation.mappings = if config.translation.enabled {
+        vec![TranslationMapping {
+            id: format!(
+                "translate-{}-{}",
+                language.as_code(),
+                language.other().as_code()
+            ),
+            source_asr_model: Some(model),
+            backend: TranslationBackend::Local,
+            local_model: LocalTranslationModel::Lfm2Q4,
+            source_lang: language,
+            target_lang: language.other(),
+        }]
+    } else {
+        Vec::new()
+    };
     config.speech.mappings = Vec::new();
-    config
-}
-
-fn base_rich_japanese_config() -> ParapperConfig {
-    let mut config = base_japanese_config();
-    config.noise_cancellation.enabled = true;
-    config.turn.detector = TurnDetector::Namo;
-    config.turn.interim_result_enabled = true;
-    config.turn.check_silence_ms = 320;
-    config.turn.interim_result_silence_ms = 320;
-    config.segmentation.segment_start_speech_ms = 96;
-    config.turn.rerecognize_full_on_complete = true;
-    config
-}
-
-fn supertonic_translation_speech_mapping(
-    id: &str,
-    target_lang: &str,
-    voice: LocalTtsVoice,
-    local_tts_language: &str,
-) -> SpeechMapping {
-    SpeechMapping {
-        id: id.to_string(),
-        source_kind: SpeechSourceKind::Translation,
-        source_asr_model: None,
-        target_lang: Some(target_lang.to_string()),
-        backend: SpeechBackend::LocalTts,
-        talker: String::new(),
-        local_tts_voice: Some(voice),
-        local_tts_language: Some(local_tts_language.to_string()),
-        local_tts_speaker_id: Some(2),
-        output_device_id: None,
-        output_device_host: None,
-        output_device_name: None,
-        muted: false,
-        volume: 0.0,
-    }
+    config.normalized()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        japanese_english_bidirectional_translation_speech_config, load_config_presets,
-        save_config_preset,
-    };
+    #[test]
+    fn first_launch_offers_both_languages_with_japanese_only_accurate_captions() {
+        use crate::config::{AsrMode, TranslationBackend, TranslationLanguage, TurnDetector};
+
+        let presets = load_config_presets(std::path::Path::new("missing-presets.json")).unwrap();
+        let cases = [
+            (
+                &[
+                    (0, "日本語 軽量"),
+                    (1, "日本語 高精度字幕"),
+                    (2, "日本語 ストリーミング字幕"),
+                    (3, "日本語 → 英語 翻訳字幕"),
+                ][..],
+                AsrModel::ReazonSpeechK2V2,
+                AsrModel::Nemotron3_5AsrStreaming0_6B560MsInt8,
+                TranslationLanguage::Ja,
+                AsrMode::Accurate,
+            ),
+            (
+                &[
+                    (0, "English · Lightweight"),
+                    (2, "English · Streaming captions"),
+                    (3, "English → Japanese · Translated captions"),
+                ][..],
+                AsrModel::NemoParakeetTdt0_6BV2Int8,
+                AsrModel::NemotronSpeechStreamingEn0_6B560MsInt8,
+                TranslationLanguage::En,
+                AsrMode::Fast,
+            ),
+        ];
+        assert_eq!(
+            presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            cases
+                .iter()
+                .flat_map(|(names, ..)| names.iter().map(|(_, name)| *name))
+                .collect::<Vec<_>>()
+        );
+        for (names, model, streaming_model, source_lang, accurate_mode) in cases {
+            for &(index, name) in names {
+                let preset = presets.iter().find(|p| p.name == name).unwrap();
+                let config = &preset.config;
+                assert!(preset.built_in);
+                config.validate().unwrap();
+                assert_eq!(
+                    config.clone().normalized(),
+                    *config,
+                    "{name}: stable after loading"
+                );
+                assert_eq!(config.asr.language, model.language());
+                assert_eq!(config.asr.model, model);
+                assert!(model.supports_precision(config.asr.precision));
+                assert!(!config.asr.multilingual_enabled);
+                assert!(
+                    config.speech.mappings.is_empty(),
+                    "{name}: captions must not speak"
+                );
+                assert!(
+                    !config.streaming_recognition.enabled,
+                    "{name}: no network server needed"
+                );
+                assert_eq!(
+                    config.required_asr_models(),
+                    if index == 2 {
+                        vec![model, streaming_model]
+                    } else {
+                        vec![model]
+                    }
+                );
+                assert_eq!(config.turn.detector, TurnDetector::Morph);
+                assert_eq!(config.turn.rerecognize_full_on_complete, index != 0);
+                assert_eq!(config.turn.interim_result_enabled, index != 0);
+                assert_eq!(config.noise_cancellation.enabled, index != 0);
+                assert_eq!(
+                    config.asr.mode,
+                    if index == 1 || index == 3 {
+                        accurate_mode
+                    } else {
+                        AsrMode::Fast
+                    }
+                );
+                assert_eq!(config.translation.enabled, index == 3);
+                let expected_mappings = if index == 3 {
+                    vec![crate::config::TranslationMapping {
+                        id: format!(
+                            "translate-{}-{}",
+                            source_lang.as_code(),
+                            source_lang.other().as_code()
+                        ),
+                        source_asr_model: Some(model),
+                        backend: TranslationBackend::Local,
+                        local_model: crate::config::LocalTranslationModel::Lfm2Q4,
+                        source_lang,
+                        target_lang: source_lang.other(),
+                    }]
+                } else {
+                    vec![]
+                };
+                assert_eq!(config.translation.mappings, expected_mappings);
+            }
+        }
+    }
+
+    use super::{load_config_presets, save_config_preset};
     use crate::config::{
-        AsrModel, InputSourceKind, LocalTtsVoice, NoiseCancellationTarget, ParapperConfig,
+        AsrModel, InputSourceKind, NoiseCancellationTarget, ParapperConfig,
         StreamingRecognitionOutputMode,
     };
-
-    #[test]
-    fn bidirectional_translation_speech_preset_uses_enabled_asr_models() {
-        let config = japanese_english_bidirectional_translation_speech_config();
-
-        assert!(config.asr.multilingual_enabled);
-        assert_eq!(
-            config.asr.enabled_models,
-            vec![
-                AsrModel::ReazonSpeechK2V2,
-                AsrModel::NemoParakeetTdt0_6BV2Int8
-            ]
-        );
-        assert_eq!(config.translation.mappings.len(), 2);
-        assert_eq!(config.speech.mappings.len(), 2);
-        assert_eq!(
-            config.speech.mappings[0].local_tts_voice,
-            Some(LocalTtsVoice::Supertonic2Onnx)
-        );
-        assert_eq!(
-            config.speech.mappings[1].local_tts_voice,
-            Some(LocalTtsVoice::Supertonic3Onnx)
-        );
-        assert_eq!(config.speech.mappings[0].local_tts_speaker_id, Some(2));
-        assert_eq!(config.speech.mappings[1].local_tts_speaker_id, Some(2));
-    }
-
-    #[test]
-    fn built_in_presets_are_available_without_user_file() {
-        let presets = load_config_presets(std::path::Path::new("missing-presets.json"))
-            .expect("built-in presets should load");
-
-        assert!(presets.iter().any(|preset| preset.built_in));
-        assert!(
-            presets
-                .iter()
-                .any(|preset| preset.name == "日本語文字起こし シンプル")
-        );
-    }
 
     #[test]
     fn built_in_presets_use_responsive_segment_start_default() {

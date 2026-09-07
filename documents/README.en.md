@@ -29,7 +29,7 @@ Parapper aims to be easy to use in situations where it runs alongside other soft
 - **Subtitles flow while you speak**: Assign a streaming ASR model (Nemotron) for interim display, and captions update continuously while you are speaking, without waiting for silence.
 - **Flexible turn detection**: In addition to silence detection (VAD), Turn Detectors can decide utterance completion from Japanese grammatical boundaries (Morph) or with an AI model (Namo), so subtitles are less likely to be cut off mid-sentence even if you pause briefly while speaking.
 - **Multilingual**: ASR supports Japanese, English, and other languages including European ones. The UI is available in Japanese and English.
-- **Ready-to-use presets**: Pick a preset for your use case — transcription only, with translation, or all the way to text-to-speech — and start right away.
+- **Ready-to-use presets**: Choose lightweight or streaming captions in Japanese or English, accurate Japanese captions, or local Japanese-to-English / English-to-Japanese translation captions.
 
 ## What it can do
 

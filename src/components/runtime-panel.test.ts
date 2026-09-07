@@ -1,7 +1,27 @@
 import { MantineProvider } from "@mantine/core";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+const sliderCallbacks = vi.hoisted(
+  () => new Map<string, (value: number) => void>(),
+);
+vi.mock("@mantine/core", async () => {
+  const actual =
+    await vi.importActual<typeof import("@mantine/core")>("@mantine/core");
+  return {
+    ...actual,
+    // Observe the real row-to-slider connection while rendering the real slider.
+    Slider: (props: import("@mantine/core").SliderProps) => {
+      sliderCallbacks.set(String(props["aria-label"]), props.onChange!);
+      return createElement(actual.Slider, props);
+    },
+  };
+});
+afterEach(() => {
+  vi.useRealTimers();
+  sliderCallbacks.clear();
+});
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
@@ -79,6 +99,44 @@ describe("runtime STT profile volume row", () => {
     expect(mutePosition).toBeGreaterThan(namePosition);
     expect(sliderPosition).toBeGreaterThan(mutePosition);
     expect(meterPosition).toBeGreaterThan(sliderPosition);
+  });
+
+  it("sends each slider's latest drag value while dragging without waiting for release", () => {
+    vi.useFakeTimers();
+    const sent = vi.fn();
+    for (const id of ["a", "b"]) {
+      renderToStaticMarkup(
+        createElement(
+          MantineProvider,
+          null,
+          createElement(SttProfileVolumeRow, {
+            profile: profile({ id }),
+            displayName: id,
+            level: { inputLevel: 0, inputLevelBeforeGain: 0 },
+            onSetVolume: sent,
+            onToggleMute: vi.fn(),
+          }),
+        ),
+      );
+    }
+    const changeA = sliderCallbacks.get("a: sttProfiles.volumeLabel")!;
+    const changeB = sliderCallbacks.get("b: sttProfiles.volumeLabel")!;
+    changeA(50);
+    changeB(30);
+    vi.advanceTimersByTime(90);
+    changeA(0);
+    expect(sent.mock.calls).toEqual([]);
+    vi.advanceTimersByTime(10);
+    expect(sent.mock.calls).toEqual([
+      ["a", 0],
+      ["b", 30],
+    ]);
+    changeA(0);
+    vi.advanceTimersByTime(200);
+    expect(sent.mock.calls).toEqual([
+      ["a", 0],
+      ["b", 30],
+    ]);
   });
 
   it("keeps disabled STT profiles out of the runtime controls", () => {

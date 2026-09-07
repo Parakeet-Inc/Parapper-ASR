@@ -319,6 +319,8 @@ impl TurnOutputSink for RecordingOutputSink {
 
 #[derive(Debug, PartialEq)]
 struct PhraseOutputSnapshot {
+    update_mode: crate::RecognizedTextUpdateMode,
+
     id: String,
     text: String,
     is_final: bool,
@@ -338,6 +340,8 @@ struct PhraseOutputSnapshot {
 impl From<&RecognizedTextOutput> for PhraseOutputSnapshot {
     fn from(output: &RecognizedTextOutput) -> Self {
         Self {
+            update_mode: output.meta.update_mode,
+
             id: output.meta.id.clone(),
             text: output.text.clone(),
             is_final: output.meta.is_final(),
@@ -440,6 +444,10 @@ impl RuntimeStateBuilder<'_> {
     }
 
     fn turn(self, turn_id: u64, turn: Turn) -> Self {
+        let source = self.runtime.source_session().clone();
+        let first = turn.draft().segment_ids.first().copied().map(crate::SegmentId);
+        if first.is_some() { self.runtime.turn_store.pending_new_turns.insert((source, first), turn_id); }
+
         self.runtime.turn_store.turns.insert(turn_id, turn);
         self
     }
@@ -469,6 +477,7 @@ impl RuntimeStateBuilder<'_> {
 
     fn pending_turn_check(self, previous_segment_id: u64) -> Self {
         self.runtime.pending.turn_check = Some(PendingTurnCheck {
+            queued_at: std::time::Instant::now(),
             previous_segment_id,
             activity_epoch: self.runtime.activity.segment_activity_epoch,
         });
@@ -776,6 +785,7 @@ fn pending_segment(
         vad_results,
         reason,
         range: AudioRange::new(GlobalSampleIndex(range.start), GlobalSampleIndex(range.end)),
+        queued_at: std::time::Instant::now(),
         created_at_frame: VadFrameIndex(segment_id),
     }
 }
@@ -860,6 +870,7 @@ fn interim_request_for_turn(request_id: u64, turn_id: u64) -> AsrRequest {
         source_audio: vec![1.0],
         source_vad_results: vec![vad(true)],
         close_reason: Some(SegmentCloseReason::InterimResultSilenceReached),
+        queued_at: std::time::Instant::now(),
         created_at_frame: VadFrameIndex(1),
     }
 }

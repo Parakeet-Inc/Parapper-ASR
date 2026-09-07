@@ -82,6 +82,10 @@ impl TextEvent {
         }
     }
 
+    fn closes_without_text(&self) -> bool {
+        matches!(&self.artifact, TextArtifact::Recognition { text, is_final: true, .. } if text.trim().is_empty())
+    }
+
     #[must_use]
     pub(crate) fn source_session_key(&self) -> parapper_stt_engine::SourceSessionKey {
         self.source.source_session_key()
@@ -110,6 +114,7 @@ pub(crate) struct HttpDeliveryMetrics {
 
 pub(crate) struct TextEventDeliveryRouter {
     capacity_per_profile: usize,
+    cancelled_turns: Mutex<HashSet<(parapper_stt_engine::SourceSessionKey, u64)>>,
     profiles: Mutex<HashMap<HttpProfileWorkerKey, Arc<HttpProfileWorker>>>,
 }
 
@@ -142,15 +147,47 @@ impl TextEventDeliveryRouter {
     pub(crate) fn new(capacity_per_profile: usize) -> Self {
         Self {
             capacity_per_profile: capacity_per_profile.max(1),
+            cancelled_turns: Mutex::new(HashSet::new()),
             profiles: Mutex::new(HashMap::new()),
         }
     }
 
     /// Enqueues matching HTTP consumers without doing network I/O. Each
-    /// profile has an independent bounded queue and worker; a failure cannot
-    /// trigger a fallback to another profile.
+    /// profile bounds normal text reservations independently of cancellation control.
+    /// Both retain source FIFO order; a failure cannot trigger a fallback to another profile.
     #[must_use]
     pub(crate) fn try_enqueue(&self, event: &TextEvent) -> Vec<DeliveryRouteFailure> {
+        // Serialize control messages with ingress so no late translation can
+        // slip back into a queue between its removal and the tombstone update.
+        let mut cancelled = self
+            .cancelled_turns
+            .lock()
+            .expect("HTTP cancellation lock poisoned");
+        let key = (event.source_session_key(), event.source.turn_id);
+        if cancelled.contains(&key) {
+            return Vec::new();
+        }
+        if event.closes_without_text() {
+            cancelled.insert(key.clone());
+            for worker in self
+                .profiles
+                .lock()
+                .expect("HTTP profile workers lock poisoned")
+                .values()
+            {
+                let mut state = worker
+                    .shared
+                    .state
+                    .lock()
+                    .expect("HTTP profile queue lock poisoned");
+                if let Some(queue) = state.by_source.get_mut(&key.0) {
+                    let before = queue.len();
+                    queue.retain(|queued| queued.source.turn_id != key.1);
+                    let removed = before - queue.len();
+                    state.reserved = state.reserved.saturating_sub(removed);
+                }
+            }
+        }
         let mut failures = Vec::new();
         for profile in event.route.http_profiles.clone() {
             if !profile_matches(&profile, event) {
@@ -291,6 +328,7 @@ struct HttpQueueState {
     ready_sources: VecDeque<parapper_stt_engine::SourceSessionKey>,
     ready_set: HashSet<parapper_stt_engine::SourceSessionKey>,
     in_flight: HashSet<parapper_stt_engine::SourceSessionKey>,
+    // Only normal text (queued or in flight) consumes bounded capacity.
     reserved: usize,
     metrics: HttpDeliveryMetrics,
     stopped: bool,
@@ -420,13 +458,21 @@ impl HttpProfileWorkerShared {
     fn try_enqueue(&self, event: TextEvent) -> Result<(), ()> {
         let source = event.source_session_key();
         let mut state = self.state.lock().expect("HTTP profile queue lock poisoned");
-        if state.stopped || state.reserved >= self.capacity {
+        let empty_final = event.closes_without_text();
+        if state.stopped || (!empty_final && state.reserved >= self.capacity) {
             state.metrics.queue_full = state.metrics.queue_full.saturating_add(1);
             return Err(());
         }
-        let queue = state.by_source.entry(source.clone()).or_default();
-        queue.push_back(event);
-        state.reserved += 1;
+        // Empty final is deduplicated at ingress and never rejected for text capacity.
+        // Keep it in the same source FIFO so receivers observe ingress order.
+        state
+            .by_source
+            .entry(source.clone())
+            .or_default()
+            .push_back(event);
+        if !empty_final {
+            state.reserved += 1;
+        }
         state.metrics.enqueued = state.metrics.enqueued.saturating_add(1);
         if !state.in_flight.contains(&source) && state.ready_set.insert(source.clone()) {
             state.ready_sources.push_back(source);
@@ -451,7 +497,9 @@ impl HttpProfileWorkerShared {
                 text_event_http::send_text_event_v1(&self.client, &self.profile.url, &event);
             let mut state = self.state.lock().expect("HTTP profile queue lock poisoned");
             state.in_flight.remove(&source);
-            state.reserved = state.reserved.saturating_sub(1);
+            if !event.closes_without_text() {
+                state.reserved = state.reserved.saturating_sub(1);
+            }
             match result {
                 Ok(()) => state.metrics.sent = state.metrics.sent.saturating_add(1),
                 Err(error) => {
@@ -653,7 +701,10 @@ fn fail_http_profile_thread_spawn_after(successful_spawns: usize) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex, mpsc};
+    use std::{
+        sync::{Arc, Mutex, mpsc},
+        time::Duration,
+    };
 
     use serde_json::{Value, json};
 
@@ -668,6 +719,126 @@ mod tests {
         HTTP_PROFILE_WORKER_TEST_LOCK
             .lock()
             .expect("HTTP profile worker test lock poisoned")
+    }
+
+    #[test]
+    fn empty_final_survives_full_queue_preserves_other_turns_and_blocks_late_replay() {
+        let _test_guard = worker_test_guard();
+        // Receiver boundary: a draft is already being sent when recognition finalizes it with empty text.
+        for other_turns in [true, false] {
+            let (release, waiting) = mpsc::channel();
+            let waiting = Mutex::new(waiting);
+            let server =
+                MockHttpServer::start_until_idle(Duration::from_secs(2), move |raw, index| {
+                    assert!(raw.starts_with("POST /events HTTP/1.1\r\n"));
+                    if index == 0 || (other_turns && (index == 1 || index == 4)) {
+                        waiting
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap();
+                    }
+                    json_response("{}")
+                });
+            let router = TextEventDeliveryRouter::new(3);
+            let mut profile = http_profile("cancel", server.port());
+            profile.send_timing = NeoSendTiming::Interim;
+            let mut draft = recognition_event("source-a", 1, "draft", vec![profile.clone()]);
+            if let TextArtifact::Recognition { is_final, .. } = &mut draft.artifact {
+                *is_final = false;
+            }
+            assert_eq!(router.try_enqueue(&draft), vec![]);
+            let first = parse_http_json(&server.recv_request());
+            for sequence in [2, 3] {
+                let mut queued = draft.clone();
+                queued.source.output_sequence = sequence;
+                if other_turns {
+                    queued.source.turn_id = sequence;
+                }
+                assert_eq!(router.try_enqueue(&queued), vec![]);
+            }
+            let mut cancel = draft.clone();
+            cancel.source.output_sequence = 4;
+            if let TextArtifact::Recognition { is_final, text, .. } = &mut cancel.artifact {
+                *is_final = true;
+                text.clear();
+            }
+            assert_eq!(router.try_enqueue(&cancel), vec![]);
+            assert_eq!(router.try_enqueue(&draft), vec![]);
+            assert_eq!(router.try_enqueue(&cancel), vec![]);
+            let next = recognition_event("source-a", 5, "next", vec![profile.clone()]);
+            if other_turns {
+                assert_eq!(
+                    router.try_enqueue(&next),
+                    vec![DeliveryRouteFailure::QueueFull {
+                        profile_id: profile.id.clone(),
+                        source: next.source_session_key(),
+                    }]
+                );
+            } else {
+                assert_eq!(router.try_enqueue(&next), vec![]);
+            }
+            release.send(()).unwrap();
+            let mut received = vec![first];
+            if other_turns {
+                router.wait_for_profile_completed(&profile, 1);
+                assert_eq!(router.try_enqueue(&next), vec![]);
+                release.send(()).unwrap();
+                router.wait_for_profile_completed(&profile, 4);
+                // Cancellation completion must leave the later text reservation intact.
+                for sequence in [6, 7] {
+                    assert_eq!(
+                        router.try_enqueue(&recognition_event(
+                            "source-a",
+                            sequence,
+                            "later",
+                            vec![profile.clone()],
+                        )),
+                        vec![]
+                    );
+                }
+                let overflow = recognition_event("source-a", 8, "overflow", vec![profile.clone()]);
+                assert_eq!(
+                    router.try_enqueue(&overflow),
+                    vec![DeliveryRouteFailure::QueueFull {
+                        profile_id: profile.id.clone(),
+                        source: overflow.source_session_key(),
+                    }]
+                );
+                release.send(()).unwrap();
+            }
+            while let Some(raw) = server.try_recv_request(Duration::from_secs(3)) {
+                received.push(parse_http_json(&raw));
+            }
+            assert_eq!(received, expected_empty_final_draft_flow(other_turns));
+            server.join();
+        }
+    }
+
+    fn expected_empty_final_draft_flow(other_turns: bool) -> Vec<Value> {
+        let mut expected_draft = expected_recognition_payload("source-a", 1, "draft");
+        expected_draft["artifact"]["is_final"] = json!(false);
+        let mut expected_cancel = expected_draft.clone();
+        expected_cancel["turn"]["output_sequence"] = json!(4);
+        expected_cancel["artifact"]["text"] = json!("");
+        expected_cancel["artifact"]["is_final"] = json!(true);
+        let mut expected = vec![expected_draft.clone()];
+        if other_turns {
+            for sequence in [2, 3] {
+                let mut queued = expected_draft.clone();
+                queued["turn"]["output_sequence"] = json!(sequence);
+                queued["turn"]["turn_id"] = json!(sequence);
+                expected.push(queued);
+            }
+        }
+        expected.push(expected_cancel);
+        expected.push(expected_recognition_payload("source-a", 5, "next"));
+        if other_turns {
+            expected.extend(
+                [6, 7].map(|sequence| expected_recognition_payload("source-a", sequence, "later")),
+            );
+        }
+        expected
     }
 
     #[test]

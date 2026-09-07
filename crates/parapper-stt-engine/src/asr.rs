@@ -13,6 +13,7 @@ use crate::{
             asr_stream_config_for_source_audio,
             maybe_shift_transcript_timestamps_for_leading_padding, normalize_asr_input_audio,
             prepare_asr_input_audio, prepare_nemotron_input_audio,
+            prepare_nemotron_streaming_bootstrap_for_range,
         },
         task::{AsrRequest, AsrStreamingSessionKey, AsrTaskKind},
     },
@@ -61,6 +62,26 @@ struct AsrStreamingState {
     backend_session: StreamingSessionId,
 }
 
+const NEMOTRON_PUSH_SAMPLES: usize = 1_280; // 80ms at 16kHz, independent of model latency.
+
+struct RequestStreamBuffer {
+    audio: Vec<f32>,
+    transcript: AsrTranscript,
+    leading_padding_samples: usize,
+    active_request: Option<crate::transcription::task::AsrRequestId>,
+}
+
+impl Default for RequestStreamBuffer {
+    fn default() -> Self {
+        Self {
+            audio: Vec::new(),
+            transcript: AsrTranscript::from_text(""),
+            leading_padding_samples: 0,
+            active_request: None,
+        }
+    }
+}
+
 /// Host-neutral ASR request executor.
 ///
 /// This owns STT-level model selection, streaming lifecycle, and input padding.
@@ -70,6 +91,7 @@ pub struct AsrExecutionRuntime {
     models: AsrModelRegistry,
     streams: HashMap<AsrStreamingSessionKey, AsrStreamingState>,
     next_model_session_id: u64,
+    request_buffers: HashMap<AsrStreamingSessionKey, RequestStreamBuffer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +125,7 @@ impl AsrExecutionRuntime {
             models,
             streams: HashMap::new(),
             next_model_session_id: 1,
+            request_buffers: HashMap::new(),
         }
     }
 
@@ -130,7 +153,25 @@ impl AsrExecutionRuntime {
         }
     }
 
+    /// Executes at most one streaming model push before returning to the host.
+    /// `None` means the same request must be resumed; no result is ready yet.
+    ///
+    /// # Errors
+    /// Returns model or streaming lifecycle failures.
+    pub fn execute_step(
+        &mut self,
+        config: &SttAsrConfig,
+        request: &AsrRequest,
+    ) -> Result<Option<AsrTranscript>> {
+        if is_nemotron_streaming_interim_request(request) {
+            self.execute_streaming_step(config, request)
+        } else {
+            self.execute(config, request).map(Some)
+        }
+    }
+
     pub fn reset_streaming_sessions(&mut self) {
+        self.request_buffers.clear();
         for (key, state) in std::mem::take(&mut self.streams) {
             if let Ok(engine) = self.models.engine_mut(key.model) {
                 engine.cancel_stream(state.backend_session);
@@ -143,6 +184,8 @@ impl AsrExecutionRuntime {
         &mut self,
         source_session: &crate::SourceSessionKey,
     ) {
+        self.request_buffers
+            .retain(|key, _| &key.source_session != source_session);
         let keys: Vec<_> = self
             .streams
             .keys()
@@ -226,11 +269,20 @@ impl AsrExecutionRuntime {
         &mut self,
         key: &AsrStreamingSessionKey,
     ) -> Result<AsrTranscript, AsrStreamingLifecycleError> {
+        let buffer = self.request_buffers.remove(key);
+        if let Some(buffer) = &buffer
+            && !buffer.audio.is_empty()
+        {
+            // Explicit finish flushes the real tail without adding silence. Live
+            // interim completion uses cancel instead; full audio goes to final ASR.
+            self.push_stream(key, &buffer.audio)?;
+        }
         let state = self
             .streams
             .remove(key)
             .ok_or_else(|| AsrStreamingLifecycleError::NotStarted(key.clone()))?;
-        self.models
+        let mut transcript = self
+            .models
             .engine_mut(key.model)
             .map_err(|error| AsrStreamingLifecycleError::Backend {
                 operation: "finish",
@@ -240,7 +292,14 @@ impl AsrExecutionRuntime {
             .map_err(|error| AsrStreamingLifecycleError::Backend {
                 operation: "finish",
                 message: error.to_string(),
-            })
+            })?;
+        if let Some(buffer) = buffer {
+            maybe_shift_transcript_timestamps_for_leading_padding(
+                &mut transcript,
+                buffer.leading_padding_samples,
+            );
+        }
+        Ok(transcript)
     }
 
     ///
@@ -252,6 +311,7 @@ impl AsrExecutionRuntime {
         &mut self,
         key: &AsrStreamingSessionKey,
     ) -> Result<(), AsrStreamingLifecycleError> {
+        self.request_buffers.remove(key);
         let Some(state) = self.streams.remove(key) else {
             return Err(AsrStreamingLifecycleError::NotStarted(key.clone()));
         };
@@ -279,33 +339,103 @@ impl AsrExecutionRuntime {
         config: &SttAsrConfig,
         request: &AsrRequest,
     ) -> Result<AsrTranscript> {
-        let key = request.streaming_session_key();
-        if !self.streams.contains_key(&key) {
-            let source_audio = if request.source_audio.is_empty() {
-                request.audio.as_slice()
-            } else {
-                request.source_audio.as_slice()
-            };
-            let source_vad_results = if request.source_vad_results.is_empty() {
-                request.vad_results.as_slice()
-            } else {
-                request.source_vad_results.as_slice()
-            };
-            let mut stream_config =
-                asr_stream_config_for_source_audio(source_audio, source_vad_results);
-            stream_config.language_hint = nemotron_language_hint(config, request.route.model);
-            self.start_stream(key.clone(), stream_config)
-                .map_err(anyhow::Error::from)?;
-        }
-
-        let audio = normalize_asr_input_audio(config.normalize_input_audio, &request.audio);
-        match self.push_stream(&key, audio.as_ref()) {
-            Ok(transcript) => Ok(transcript),
-            Err(error) => {
-                let _ = self.cancel_stream(&key);
-                Err(anyhow::Error::from(error))
+        loop {
+            if let Some(transcript) = self.execute_streaming_step(config, request)? {
+                return Ok(transcript);
             }
         }
+    }
+
+    fn execute_streaming_step(
+        &mut self,
+        config: &SttAsrConfig,
+        request: &AsrRequest,
+    ) -> Result<Option<AsrTranscript>> {
+        let key = request.streaming_session_key();
+        let mut buffer = self.request_buffers.remove(&key).unwrap_or_default();
+        if buffer.active_request.is_none() {
+            buffer.audio.extend_from_slice(&request.audio);
+            buffer.active_request = Some(request.request_id);
+        } else if buffer.active_request != Some(request.request_id) {
+            self.request_buffers.insert(key, buffer);
+            return Err(anyhow!(
+                "streaming request must finish before another request on the same stream"
+            ));
+        }
+        let result = self.feed_buffered_nemotron(config, request, &key, &mut buffer);
+        if let Err(error) = result {
+            let _ = self.cancel_stream(&key);
+            return Err(error);
+        }
+        let finished = result?;
+        let transcript = if finished {
+            buffer.active_request = None;
+            let mut transcript = buffer.transcript.clone();
+            maybe_shift_transcript_timestamps_for_leading_padding(
+                &mut transcript,
+                buffer.leading_padding_samples,
+            );
+            Some(transcript)
+        } else {
+            None
+        };
+        self.request_buffers.insert(key, buffer);
+        Ok(transcript)
+    }
+
+    fn feed_buffered_nemotron(
+        &mut self,
+        config: &SttAsrConfig,
+        request: &AsrRequest,
+        key: &AsrStreamingSessionKey,
+        buffer: &mut RequestStreamBuffer,
+    ) -> Result<bool> {
+        if !self.streams.contains_key(key) {
+            let source = if request.source_audio.is_empty() {
+                &request.audio
+            } else {
+                &request.source_audio
+            };
+            let vads = if request.source_vad_results.is_empty() {
+                &request.vad_results
+            } else {
+                &request.source_vad_results
+            };
+            let speech = asr_stream_config_for_source_audio(source, vads)
+                .speech_range_samples
+                .unwrap_or(parapper_models::asr::AsrSpeechRangeSamples {
+                    start: 0,
+                    end: source.len(),
+                });
+            // Include the actual VAD pre-roll in the one-time legacy bootstrap.
+            // Cutting it to the first 80ms would clamp a later speech onset and
+            // turn existing leading silence into newly inserted padding.
+            let first_len = (speech.start + NEMOTRON_PUSH_SAMPLES).div_ceil(NEMOTRON_PUSH_SAMPLES)
+                * NEMOTRON_PUSH_SAMPLES;
+            if buffer.audio.len() < first_len {
+                return Ok(true);
+            }
+            let prepared =
+                prepare_nemotron_streaming_bootstrap_for_range(&buffer.audio[..first_len], speech);
+            buffer.leading_padding_samples = prepared.leading_padding_samples;
+            self.start_stream(
+                key.clone(),
+                AsrStreamConfig {
+                    speech_range_samples: None,
+                    language_hint: nemotron_language_hint(config, request.route.model),
+                },
+            )?;
+            // Prepare the legacy bootstrap once, then yield between every
+            // model push, including initial silence/fade audio.
+            let prepared_audio = prepared.audio.into_owned();
+            buffer.audio.splice(..first_len, prepared_audio);
+        }
+        let complete_samples = buffer.audio.len().min(NEMOTRON_PUSH_SAMPLES);
+        if complete_samples == NEMOTRON_PUSH_SAMPLES {
+            buffer.transcript = self.push_stream(key, &buffer.audio[..complete_samples])?;
+            buffer.audio.drain(..complete_samples);
+        }
+        Ok(buffer.audio.len() < NEMOTRON_PUSH_SAMPLES)
     }
 
     fn execute_offline(
@@ -352,8 +482,10 @@ fn is_nemotron_streaming_interim_request(request: &AsrRequest) -> bool {
 }
 
 fn legacy_model_session_id(session: &AsrStreamingSessionKey) -> StreamingSessionId {
+    // This backend key identifies an audio stream. It never participates in Turn
+    // allocation or confirmation, including when no Turn has been allocated yet.
     StreamingSessionId::new(
-        session.turn_id.0,
+        session.segment_id.map_or(0, |segment| segment.0),
         session.segment_id.map(|segment| segment.0),
     )
 }

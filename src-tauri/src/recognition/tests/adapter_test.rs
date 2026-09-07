@@ -20,6 +20,7 @@ fn completed_interim_result_from_asr_port_is_forwarded_to_runtime_output() {
         source_audio: vec![0.0; 32_000],
         source_vad_results: vec![vad(true)],
         close_reason: Some(SegmentCloseReason::InterimResultSilenceReached),
+        queued_at: std::time::Instant::now(),
         created_at_frame: VadFrameIndex(1),
     };
     let result = AsrResult {

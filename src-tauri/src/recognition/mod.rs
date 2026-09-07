@@ -6,6 +6,7 @@ mod input;
 mod input_source;
 mod language_adapter;
 mod model_factory;
+mod output_receiver;
 mod output_sink;
 mod session;
 mod streaming;

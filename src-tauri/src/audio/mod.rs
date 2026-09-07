@@ -10,7 +10,7 @@ pub use device::{DeviceInfo, collect_input_devices, collect_output_devices};
 pub use input::{ASR_SAMPLE_RATE, RunningAudioInput};
 #[allow(
     unused_imports,
-    reason = "the explicit capture API is shared with recognition runtime integration"
+    reason = "Phase 1 explicit capture API is exported before recognition runtime integration"
 )]
 pub(crate) use input::{
     AudioInputProcessor, ExplicitAudioLaneStartup, PreparedExplicitAudioInput, ProcessedAudioChunk,
@@ -21,6 +21,6 @@ pub use loopback_permission::{open_system_audio_settings, request_system_audio_p
 pub(crate) use output::play_mono_samples;
 #[allow(
     unused_imports,
-    reason = "capture sequence metadata is shared with recognition runtime integration"
+    reason = "Phase 1 capture sequence is exported before recognition runtime integration"
 )]
 pub(crate) use stream::{CaptureSequence, InputChunk};

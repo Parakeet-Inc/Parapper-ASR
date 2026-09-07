@@ -6,8 +6,7 @@ use std::{
 
 use anyhow::{Result, anyhow};
 use parapper_models::asr::{
-    AsrEngine, AsrLanguage, AsrModel, AsrSpeechRangeSamples, AsrStreamConfig, AsrTranscript,
-    StreamingSessionId,
+    AsrEngine, AsrLanguage, AsrModel, AsrStreamConfig, AsrTranscript, StreamingSessionId,
 };
 
 use super::{AsrExecutionRuntime, AsrModelRegistry};
@@ -82,34 +81,6 @@ impl AsrEngine for RecordingEngine {
 }
 
 #[test]
-fn streaming_requests_start_once_and_feed_only_raw_source_pcm_deltas() {
-    let (mut runtime, calls) = streaming_runtime(VecDeque::new());
-    let config = asr_config(NEMOTRON_MODEL, false);
-    let first = nemotron_interim_request(1, 0..NEMOTRON_CHUNK_SAMPLES as u64, 1.0);
-    let second = nemotron_interim_request(2, 0..(NEMOTRON_CHUNK_SAMPLES * 2) as u64, 2.0);
-
-    runtime.execute(&config, &first).unwrap();
-    runtime.execute(&config, &second).unwrap();
-
-    let calls = calls.lock().unwrap();
-    assert_eq!(calls.starts, vec![StreamingSessionId::new(1, Some(1))]);
-    assert_eq!(
-        calls.stream_configs,
-        vec![AsrStreamConfig {
-            speech_range_samples: Some(AsrSpeechRangeSamples {
-                start: 0,
-                end: NEMOTRON_CHUNK_SAMPLES,
-            }),
-            language_hint: None,
-        }]
-    );
-    assert_eq!(calls.streaming_audio.len(), 2);
-    assert_eq!(calls.streaming_audio[0], vec![1.0; NEMOTRON_CHUNK_SAMPLES]);
-    assert_eq!(calls.streaming_audio[1], vec![2.0; NEMOTRON_CHUNK_SAMPLES]);
-    assert!(calls.offline_audio.is_empty());
-}
-
-#[test]
 fn multilingual_nemotron_receives_japanese_hint_for_japanese_completion_without_language_id() {
     let (mut runtime, calls) = streaming_runtime(VecDeque::new());
     let config = asr_config(AsrModel::ReazonSpeechK2V2, false);
@@ -122,10 +93,7 @@ fn multilingual_nemotron_receives_japanese_hint_for_japanese_completion_without_
     assert_eq!(
         actual,
         vec![AsrStreamConfig {
-            speech_range_samples: Some(AsrSpeechRangeSamples {
-                start: 0,
-                end: NEMOTRON_CHUNK_SAMPLES,
-            }),
+            speech_range_samples: None,
             language_hint: Some(AsrLanguage::Japanese),
         }]
     );
@@ -145,10 +113,7 @@ fn multilingual_nemotron_keeps_auto_prompt_when_language_id_is_enabled() {
     assert_eq!(
         actual,
         vec![AsrStreamConfig {
-            speech_range_samples: Some(AsrSpeechRangeSamples {
-                start: 0,
-                end: NEMOTRON_CHUNK_SAMPLES,
-            }),
+            speech_range_samples: None,
             language_hint: None,
         }]
     );
@@ -174,7 +139,7 @@ fn failed_streaming_delta_cancels_the_model_session_without_replaying_source_aud
             StreamingSessionId::new(1, Some(1))
         ]
     );
-    assert_eq!(calls.streaming_audio[1], vec![2.0; NEMOTRON_CHUNK_SAMPLES]);
+    assert_eq!(calls.streaming_audio.last().unwrap(), &vec![2.0; 1_280]);
 }
 
 #[test]
@@ -222,7 +187,7 @@ fn source_reset_cancels_only_that_source_and_keeps_other_stream_active() {
         2,
         "source B stream must not be restarted by source A reset"
     );
-    assert_eq!(calls.streaming_audio[2], vec![2.0; NEMOTRON_CHUNK_SAMPLES]);
+    assert_eq!(calls.streaming_audio.last().unwrap(), &vec![2.0; 1_280]);
 }
 
 #[test]
@@ -386,6 +351,7 @@ fn padded_interim_request() -> AsrRequest {
         source_audio: vec![0.0; 32_000],
         source_vad_results: vec![vad(true), vad(true), vad(false), vad(true)],
         close_reason: Some(SegmentCloseReason::InterimResultSilenceReached),
+        queued_at: std::time::Instant::now(),
         created_at_frame: VadFrameIndex(1),
     }
 }
@@ -410,6 +376,7 @@ fn nemotron_interim_request(request_id: u64, range: Range<u64>, sample: f32) -> 
         source_audio: vec![sample; len],
         source_vad_results: vec![vad(true)],
         close_reason: Some(SegmentCloseReason::InterimChunkReached),
+        queued_at: std::time::Instant::now(),
         created_at_frame: VadFrameIndex(request_id),
     }
 }
@@ -433,6 +400,7 @@ fn nemotron_completion_request(request_id: u64, range: Range<u64>) -> AsrRequest
         source_audio: vec![1.0; len],
         source_vad_results: vec![vad(true), vad(false)],
         close_reason: Some(SegmentCloseReason::EndSilenceReached),
+        queued_at: std::time::Instant::now(),
         created_at_frame: VadFrameIndex(request_id),
     }
 }
@@ -442,4 +410,199 @@ fn vad(is_speech: bool) -> VadResult {
         probability: if is_speech { 0.9 } else { 0.0 },
         is_speech,
     }
+}
+
+#[test]
+fn nemotron_pushes_80ms_with_one_legacy_bootstrap_regardless_of_request_granularity() {
+    for normalize in [false, true] {
+        let mut source = vec![0.1_f32; 6_400];
+        source[0] = 1.0; // The initial fade removes this peak before normalization.
+        source[2_560..3_840].fill(0.5);
+        let mut expected = vec![0.0; 1_280];
+        let faded: Vec<_> = source[..1_280]
+            .iter()
+            .enumerate()
+            .map(|(index, sample)| sample * (f32::from(u16::try_from(index).unwrap()) / 1280.0))
+            .collect();
+        expected.extend(faded);
+        expected.extend_from_slice(&source[1_280..]);
+        for request_samples in [512, 1_280, 6_400] {
+            let (mut runtime, calls) = streaming_runtime(VecDeque::new());
+            let config = asr_config(NEMOTRON_MODEL, normalize);
+            let mut consumed = 0;
+            for delta in source.chunks(request_samples) {
+                consumed += delta.len();
+                let mut request =
+                    nemotron_interim_request(1, 0..u64::try_from(consumed).unwrap(), 0.0);
+                request.audio = delta.to_vec();
+                request.source_audio = source[..consumed].to_vec();
+                request.source_vad_results = vec![VadResult {
+                    is_speech: true,
+                    probability: 1.0,
+                }];
+                runtime.execute(&config, &request).unwrap();
+                if consumed < 1_280 {
+                    assert!(
+                        calls.lock().unwrap().streaming_audio.is_empty(),
+                        "hold a short delta without padding"
+                    );
+                }
+            }
+            let actual_audio = calls.lock().unwrap().streaming_audio.clone();
+            assert_eq!(
+                actual_audio,
+                expected
+                    .chunks(1_280)
+                    .map(<[f32]>::to_vec)
+                    .collect::<Vec<_>>(),
+                "normalize={normalize}, request_samples={request_samples}"
+            );
+            assert_eq!(
+                calls.lock().unwrap().stream_configs[0].speech_range_samples,
+                None,
+                "already prepared PCM must not be bootstrapped twice"
+            );
+        }
+    }
+}
+
+#[test]
+fn nemotron_bootstrap_uses_existing_vad_preroll_once_without_clamping_speech_to_first_80ms() {
+    let (mut runtime, calls) = streaming_runtime(VecDeque::new());
+    let config = asr_config(NEMOTRON_MODEL, true);
+    let source = [vec![0.0; 2_560], vec![0.25; 3_840]].concat();
+    let mut start = 0;
+    // SegmentStarted contains VAD pre-roll plus the speech-start threshold;
+    // subsequent SegmentExtended events supply 32ms deltas.
+    for end in (3_584..6_400).step_by(512).chain(std::iter::once(6_400)) {
+        let mut request = nemotron_interim_request(1, 0..u64::try_from(end).unwrap(), 0.0);
+        request.audio = source[start..end].to_vec();
+        request.source_audio = source[..end].to_vec();
+        request.source_vad_results = (0..end / 512).map(|index| vad(index >= 5)).collect();
+        runtime.execute(&config, &request).unwrap();
+        start = end;
+    }
+    let actual = calls.lock().unwrap().streaming_audio.clone();
+    assert_eq!(
+        actual,
+        vec![
+            vec![0.0; 1_280],
+            vec![0.25; 1_280],
+            vec![0.25; 1_280],
+            vec![0.25; 1_280]
+        ]
+    );
+}
+
+#[test]
+fn ordinary_asr_normalizes_each_vad_td_unit_as_a_whole_including_interim() {
+    let calls = Arc::new(Mutex::new(Calls::default()));
+    let mut models = AsrModelRegistry::default();
+    models
+        .insert(
+            AsrModel::ReazonSpeechK2V2,
+            Box::new(RecordingEngine {
+                calls: calls.clone(),
+                transcript: AsrTranscript::from_text("recognized"),
+            }),
+        )
+        .unwrap();
+    let mut runtime = AsrExecutionRuntime::new(models);
+    for (kind, amplitude) in [
+        (AsrTaskKind::InterimDisplay, 0.5),
+        (AsrTaskKind::CompletionCheck, 0.25),
+    ] {
+        let mut request = padded_interim_request();
+        request.kind = kind;
+        request.audio[4_000..8_000].fill(amplitude);
+        request.audio[12_000..16_000].fill(amplitude / 5.0);
+        runtime
+            .execute(&asr_config(AsrModel::ReazonSpeechK2V2, true), &request)
+            .unwrap();
+    }
+    let actual = calls.lock().unwrap().offline_audio.clone();
+    assert_eq!(actual.len(), 2);
+    for audio in actual {
+        let peak = audio.iter().copied().fold(0.0_f32, f32::max);
+        assert!((peak - 0.95).abs() < 0.000_001);
+        // 320ms leading edge silence; the quieter region stays five times quieter.
+        assert!((audio[5_120 + 14_000] - 0.19).abs() < 0.000_001);
+    }
+}
+
+#[test]
+fn explicit_stream_finish_flushes_real_sub_80ms_tail_and_keeps_bootstrap_timestamp_offset() {
+    let calls = Arc::new(Mutex::new(Calls::default()));
+    let mut models = AsrModelRegistry::default();
+    models
+        .insert(
+            NEMOTRON_MODEL,
+            Box::new(RecordingEngine {
+                calls: calls.clone(),
+                transcript: AsrTranscript::from_parts(
+                    "text",
+                    vec!["text".into()],
+                    Some(&[1.0]),
+                    None,
+                ),
+            }),
+        )
+        .unwrap();
+    let mut runtime = AsrExecutionRuntime::new(models);
+    let config = asr_config(NEMOTRON_MODEL, true);
+    let mut request = nemotron_interim_request(1, 0..1_280, 0.1);
+    let first = runtime.execute(&config, &request).unwrap();
+    request.audio = vec![0.2; 512];
+    runtime.execute(&config, &request).unwrap();
+    assert_eq!(
+        calls.lock().unwrap().streaming_audio.len(),
+        2,
+        "short tail stays buffered"
+    );
+    let final_text = runtime
+        .finish_stream(&request.streaming_session_key())
+        .unwrap();
+    let actual = calls.lock().unwrap().streaming_audio.clone();
+    assert_eq!(actual.len(), 3);
+    assert_eq!(
+        actual[2],
+        vec![0.2; 512],
+        "explicit finish must not normalize or pad the real tail"
+    );
+    assert_eq!(
+        final_text, first,
+        "the synthetic prefix offset is removed exactly once in both outputs"
+    );
+    assert!((final_text.tokens[0].start_sec.unwrap() - 0.92).abs() < 0.000_001);
+}
+
+#[test]
+fn streaming_execution_yields_after_each_80ms_and_resumes_without_replaying_audio() {
+    let (mut runtime, calls) = streaming_runtime(VecDeque::new());
+    let config = asr_config(AsrModel::ReazonSpeechK2V2, false);
+    let request = nemotron_interim_request(1, 0..5120, 0.25);
+    let mut steps = 0;
+    loop {
+        let before = calls.lock().unwrap().streaming_audio.len();
+        let result = runtime.execute_step(&config, &request).unwrap();
+        let after = calls.lock().unwrap().streaming_audio.len();
+        assert_eq!(
+            after - before,
+            1,
+            "return control after exactly one model push"
+        );
+        steps += 1;
+        assert!(
+            steps <= 8,
+            "resumption must finish without replaying the request"
+        );
+        if result.is_some() {
+            break;
+        }
+    }
+    let actual = calls.lock().unwrap().streaming_audio.clone();
+    let (mut uninterrupted, reference) = streaming_runtime(VecDeque::new());
+    uninterrupted.execute(&config, &request).unwrap();
+    assert_eq!(actual, reference.lock().unwrap().streaming_audio);
+    assert!(actual.iter().all(|chunk| chunk.len() == 1280));
 }

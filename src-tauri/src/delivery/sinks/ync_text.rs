@@ -4,6 +4,7 @@ use std::{
     thread::{self, JoinHandle},
 };
 
+use parapper_stt_engine::SourceSessionKey;
 use tauri::AppHandle;
 use uuid::Uuid;
 
@@ -18,7 +19,7 @@ use crate::{
 use super::{DispatchContext, RecognizedTextSink};
 
 static TEXT_DELIVERY_QUEUE: OnceLock<mpsc::Sender<TextDeliveryRequest>> = OnceLock::new();
-static TEXT_ID_SESSION_CACHE: Mutex<Option<(u64, String)>> = Mutex::new(None);
+static TEXT_ID_SESSION_CACHE: OnceLock<Mutex<HashMap<SourceSessionKey, String>>> = OnceLock::new();
 
 pub(crate) static SINK: YncTextSink = YncTextSink;
 
@@ -54,9 +55,10 @@ fn enqueue_recognized_text_for_ync_text(ctx: &DispatchContext<'_>, output: &Reco
     let source = output.meta.source();
     let text_id = {
         let mut cache = TEXT_ID_SESSION_CACHE
+            .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
             .expect("YNC text id cache lock poisoned");
-        text_id_for_turn(&mut cache, source.turn_session_id, source.turn_id)
+        text_id_for_turn(&mut cache, source.source_session_key(), source.turn_id)
     };
     enqueue_text_to_neo_if_needed(
         ctx.handle,
@@ -69,18 +71,15 @@ fn enqueue_recognized_text_for_ync_text(ctx: &DispatchContext<'_>, output: &Reco
 }
 
 fn text_id_for_turn(
-    cache: &mut Option<(u64, String)>,
-    turn_session_id: u64,
+    cache: &mut HashMap<SourceSessionKey, String>,
+    session: SourceSessionKey,
     turn_id: u64,
 ) -> String {
-    let session_uuid = match cache {
-        Some((session, uuid)) if *session == turn_session_id => uuid.clone(),
-        _ => {
-            let uuid = Uuid::new_v4().to_string();
-            *cache = Some((turn_session_id, uuid.clone()));
-            uuid
-        }
-    };
+    // Retain a UUID per structured source/session identity for
+    // the process lifetime so interleaved or delayed updates keep their identity.
+    let session_uuid = cache
+        .entry(session)
+        .or_insert_with(|| Uuid::new_v4().to_string());
     format!("{session_uuid}-{turn_id}")
 }
 
@@ -261,12 +260,23 @@ pub(crate) fn should_send_to_neo(config: &ParapperConfig, _is_final: bool) -> bo
 #[cfg(test)]
 mod tests {
     use super::{select_indices_to_send, text_id_for_turn};
+    use parapper_stt_engine::SourceSessionKey;
+    use std::collections::HashMap;
+
+    fn source_session(id: u64) -> SourceSessionKey {
+        SourceSessionKey::new(id, "source".into())
+    }
 
     #[test]
-    fn text_id_is_stable_across_interim_and_final_of_same_turn() {
-        let mut cache = None;
-        let interim = text_id_for_turn(&mut cache, 7, 3);
-        let final_id = text_id_for_turn(&mut cache, 7, 3);
+    fn text_id_is_stable_when_other_sources_interleave_before_final() {
+        let mut cache = HashMap::new();
+        let interim = text_id_for_turn(&mut cache, source_session(7), 3);
+        let other_source = text_id_for_turn(&mut cache, source_session(8), 3);
+        let same_session_other_source =
+            text_id_for_turn(&mut cache, SourceSessionKey::new(7, "other".into()), 3);
+        assert_ne!(interim, same_session_other_source);
+        let final_id = text_id_for_turn(&mut cache, source_session(7), 3);
+        assert_ne!(interim, other_source);
 
         assert_eq!(interim, final_id);
         assert!(interim.ends_with("-3"));
@@ -274,9 +284,9 @@ mod tests {
 
     #[test]
     fn text_id_shares_session_uuid_across_turns_but_differs_by_turn_id() {
-        let mut cache = None;
-        let turn_one = text_id_for_turn(&mut cache, 7, 1);
-        let turn_two = text_id_for_turn(&mut cache, 7, 2);
+        let mut cache = HashMap::new();
+        let turn_one = text_id_for_turn(&mut cache, source_session(7), 1);
+        let turn_two = text_id_for_turn(&mut cache, source_session(7), 2);
 
         let prefix_one = turn_one
             .rsplit_once('-')
@@ -295,9 +305,9 @@ mod tests {
 
     #[test]
     fn new_session_generates_a_different_uuid_prefix() {
-        let mut cache = None;
-        let first_session = text_id_for_turn(&mut cache, 7, 1);
-        let second_session = text_id_for_turn(&mut cache, 8, 1);
+        let mut cache = HashMap::new();
+        let first_session = text_id_for_turn(&mut cache, source_session(7), 1);
+        let second_session = text_id_for_turn(&mut cache, source_session(8), 1);
 
         let prefix_one = first_session
             .rsplit_once('-')

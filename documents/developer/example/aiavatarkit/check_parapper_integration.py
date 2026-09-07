@@ -193,13 +193,62 @@ async def self_test() -> None:
                                 "version": 1,
                                 "type": "turn.partial",
                                 "session_id": protocol_session_id,
+                                "turn_session_id": 1,
                                 "turn_id": 1,
                                 "revision": 1,
+                                "segment_id": 1,
+                                "previous_segment_id": None,
                                 "text": "疎通",
+                                "source_asr_model": "self-test",
+                                "source_language": "ja",
+                                "detected_language": None,
+                                "elapsed_ms": 10,
                             },
                             ensure_ascii=False,
                         )
                     )
+                    # Wire boundary: simulate a draft corrected to empty by final
+                    # ASR, immediately followed by another utterance. The real
+                    # AIAvatarKit receiver must reset recording between the two.
+                    for event in [
+                        {
+                            "version": 1,
+                            "type": "turn.final",
+                            "session_id": protocol_session_id,
+                            "turn_session_id": 1,
+                            "turn_id": 1,
+                            "revision": 2,
+                            "segment_id": 1,
+                            "previous_segment_id": None,
+                            "text": "",
+                            "source_asr_model": "self-test",
+                            "source_language": "ja",
+                            "detected_language": None,
+                            "audio_duration_ms": 50,
+                            "elapsed_ms": 10,
+                        },
+                        {
+                            "version": 1,
+                            "type": "speech.started",
+                            "session_id": protocol_session_id,
+                        },
+                        {
+                            "version": 1,
+                            "type": "turn.partial",
+                            "session_id": protocol_session_id,
+                            "turn_session_id": 1,
+                            "turn_id": 2,
+                            "revision": 1,
+                            "segment_id": 2,
+                            "previous_segment_id": None,
+                            "text": "次の発話",
+                            "source_asr_model": "self-test",
+                            "source_language": "ja",
+                            "detected_language": None,
+                            "elapsed_ms": 10,
+                        },
+                    ]:
+                        await socket.send(json.dumps(event, ensure_ascii=False))
                 continue
             observed_stop = json.loads(message)
             if observed_stop.get("type") == "session.stop":
@@ -212,9 +261,9 @@ async def self_test() -> None:
                     "type": "turn.final",
                     "session_id": protocol_session_id,
                     "turn_session_id": 1,
-                    "turn_id": 1,
+                    "turn_id": 2,
                     "revision": 2,
-                    "segment_id": 1,
+                    "segment_id": 2,
                     "previous_segment_id": None,
                     "text": "疎通確認に成功しました。",
                     "source_asr_model": "self-test",
@@ -256,9 +305,9 @@ async def self_test() -> None:
     assert observed_stop is not None
     assert observed_stop["type"] == "session.stop"
     assert observed_stop["session_id"] == observed_start["session_id"]
-    assert observed_frames and max(observed_frames) <= 3200
-    assert result.recording_started == 1
-    assert result.partials == ["疎通"]
+    assert observed_frames == [FRAME_BYTES, FRAME_BYTES]
+    assert result.recording_started == 2
+    assert result.partials == ["疎通", "次の発話"]
     assert result.finals == ["疎通確認に成功しました。"]
     print_event("self_test.pass", binary_frame_sizes=observed_frames)
 

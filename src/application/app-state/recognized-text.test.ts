@@ -94,3 +94,34 @@ it("keeps translated rows separate when source ids differ", () => {
     "source-b",
   ]);
 });
+
+it("replaces a draft with an empty final and rejects a late interim", () => {
+  const draft = { ...firstRecognizedEvent(), text: "draft", is_final: false };
+  const final = {
+    ...draft,
+    text: "",
+    is_final: true,
+    source: {
+      ...draft.source,
+      output_sequence: draft.source.output_sequence + 1,
+    },
+  };
+  const other = {
+    ...draft,
+    source: {
+      ...draft.source,
+      identity: { ...draft.source.identity, source_id: "other-input" },
+    },
+  };
+  const completed = upsertRecognizedText([draft, other], final);
+  expect(completed).toEqual([final, other]);
+  expect(
+    upsertRecognizedText(completed, {
+      ...draft,
+      source: {
+        ...draft.source,
+        output_sequence: final.source.output_sequence + 1,
+      },
+    }),
+  ).toEqual([final, other]);
+});

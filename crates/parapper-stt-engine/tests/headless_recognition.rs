@@ -8,8 +8,7 @@ use parapper_stt_engine::{
     transcription::{
         planner::{PendingAsrSegment, PlannerConfig, take_next_request_segment_plan},
         reducer::{
-            AsrRequestStaleInput, AsrResultAction, AsrResultCompletionFailureAction,
-            AsrResultReductionInput, reduce_asr_result,
+            AsrRequestStaleInput, AsrResultAction, AsrResultReductionInput, reduce_asr_result,
         },
         route::{RecognitionRoute, RecognitionRouteSelection},
         task::{
@@ -69,6 +68,7 @@ fn headless_host_drives_segment_asr_turn_and_structured_output_without_tauri() {
         source_vad_results,
         reason,
         range: AudioRange::new(GlobalSampleIndex(0), GlobalSampleIndex(audio_len)),
+        queued_at: std::time::Instant::now(),
         created_at_frame: VadFrameIndex(1),
     }]);
     let planner_config = PlannerConfig {
@@ -80,7 +80,7 @@ fn headless_host_drives_segment_asr_turn_and_structured_output_without_tauri() {
     let request = plan.into_request(
         &planner_config,
         AsrRequestId(1),
-        1,
+        parapper_stt_engine::transcription::task::AsrTurnTarget::New,
         0,
         RecognitionRouteSelection {
             route,
@@ -105,7 +105,6 @@ fn headless_host_drives_segment_asr_turn_and_structured_output_without_tauri() {
                 split_route: None,
             },
             completion_has_non_empty_draft: false,
-            completion_failure_action: AsrResultCompletionFailureAction::KeepOpen,
             completion_rerecognition_purpose: None,
             pending_rerecognition_purpose: None,
         },

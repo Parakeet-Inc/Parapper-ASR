@@ -185,7 +185,7 @@ export const ja = {
     asrNormalizeInput: {
       label: "入力前に音量を正規化する",
       description:
-        "ON にすると、ASR と言語判定へ渡す音声をピーク基準で正規化します。VAD の判定には影響しません。",
+        "ON にすると、VAD・発話終了判定で区切った通常 ASR の認識単位と、言語判定用の音声をピーク基準で正規化します。Nemotron のストリーミング途中認識には適用しません。VAD の判定には影響しません。",
     },
     namoTurnConfidence: {
       label: "Namo confidence threshold",
@@ -263,8 +263,6 @@ export const ja = {
       duplicateSurface: "同じ表記のHotwordが複数あります。",
       pathCollision:
         "表記または読みが別のHotwordと同じトークン経路になります。",
-      terminalPrefix:
-        "他の表記または読みと接頭辞関係にあります。短い候補か長い候補のどちらかを変更してください。",
       readings: "読み（任意）",
       readingsDescription:
         "複数の読みは改行で区切ります。未指定でも登録できます。",

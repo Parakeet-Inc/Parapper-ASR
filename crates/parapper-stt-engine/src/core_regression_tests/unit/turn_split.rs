@@ -150,8 +150,8 @@ fn turn_runtime_timeout_after_internal_grammar_boundary_finalizes_same_turn() {
         .expect("open turn timeout should dispatch rerecognition before final");
     assert_eq!(timeout_rerecognition.kind, AsrTaskKind::Rerecognition);
     assert_eq!(
-        timeout_rerecognition.target.turn_id,
-        TurnId(1),
+        timeout_rerecognition.target.allocated_turn_id(),
+        Some(TurnId(1)),
         "timeout ASR should still target the same open turn"
     );
 

@@ -35,17 +35,15 @@ impl From<TurnId> for AsrTurnTarget {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AsrStreamingSessionKey {
     pub model: AsrModel,
-    pub turn_id: TurnId,
     pub segment_id: Option<SegmentId>,
     pub source_session: SourceSessionKey,
 }
 
 impl AsrStreamingSessionKey {
     #[must_use]
-    pub fn new(model: AsrModel, turn_id: TurnId, segment_id: Option<SegmentId>) -> Self {
+    pub fn new(model: AsrModel, segment_id: Option<SegmentId>) -> Self {
         Self {
             model,
-            turn_id,
             segment_id,
             source_session: SourceSessionKey::legacy_single_source(0),
         }
@@ -54,13 +52,11 @@ impl AsrStreamingSessionKey {
     #[must_use]
     pub fn for_source(
         model: AsrModel,
-        turn_id: TurnId,
         segment_id: Option<SegmentId>,
         source_session: SourceSessionKey,
     ) -> Self {
         Self {
             model,
-            turn_id,
             segment_id,
             source_session,
         }
@@ -117,10 +113,6 @@ pub struct AsrTarget {
     /// Whether this request creates a turn on first usable result or extends
     /// an already-created turn.
     pub turn_target: AsrTurnTarget,
-    /// Compatibility projection for older observers. For `New` requests this
-    /// may contain a segment-derived value, but it is never an allocated turn
-    /// id; consumers must inspect [`Self::turn_target`].
-    pub turn_id: TurnId,
     pub turn_revision: TurnRevision,
     pub range: AudioRange,
     pub first_segment_id: Option<SegmentId>,
@@ -129,6 +121,14 @@ pub struct AsrTarget {
 }
 
 impl AsrTarget {
+    #[must_use]
+    pub const fn allocated_turn_id(&self) -> Option<TurnId> {
+        match self.turn_target {
+            AsrTurnTarget::New => None,
+            AsrTurnTarget::Existing(id) => Some(id),
+        }
+    }
+
     #[must_use]
     /// Creates an ASR target over a turn and optional contiguous segment range.
     ///
@@ -149,13 +149,8 @@ impl AsrTarget {
             );
         }
         let turn_target = turn_target.into();
-        let turn_id = match turn_target {
-            AsrTurnTarget::New => TurnId(0),
-            AsrTurnTarget::Existing(turn_id) => turn_id,
-        };
         Self {
             turn_target,
-            turn_id,
             turn_revision,
             range,
             first_segment_id,
@@ -187,6 +182,11 @@ pub struct AsrRequest {
     pub source_audio: Vec<f32>,
     pub source_vad_results: Vec<VadResult>,
     pub close_reason: Option<crate::SegmentCloseReason>,
+    /// Monotonic occurrence time, comparable across source sessions.
+    /// Scheduling metadata only: never use this clock for Turn boundaries or
+    /// silence timeouts, which are driven by audio frames. Preserve it when
+    /// promoting a completion request to full-turn rerecognition.
+    pub queued_at: std::time::Instant,
     pub created_at_frame: VadFrameIndex,
 }
 
@@ -205,6 +205,8 @@ pub struct AsrResult {
 pub enum AsrResultStatus {
     Ok(AsrTranscript),
     Failed(String),
+    /// Queued interim inference was superseded by a streaming reset.
+    Cancelled,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -229,7 +231,6 @@ impl AsrRequest {
     pub fn streaming_session_key(&self) -> AsrStreamingSessionKey {
         AsrStreamingSessionKey::for_source(
             self.route.model,
-            self.target.turn_id,
             self.target.last_segment_id,
             self.target.source_session.clone(),
         )
@@ -247,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn streaming_session_identity_includes_model_turn_and_latest_segment() {
+    fn streaming_session_identity_includes_model_and_latest_segment_without_turn_allocation() {
         let route = RecognitionRoute::from_model(AsrModel::ReazonSpeechK2V2);
         let request = AsrRequest {
             request_id: AsrRequestId(1),
@@ -266,12 +267,13 @@ mod tests {
             source_audio: vec![0.0; 10],
             source_vad_results: Vec::new(),
             close_reason: None,
+            queued_at: std::time::Instant::now(),
             created_at_frame: VadFrameIndex(1),
         };
 
         assert_eq!(
             request.streaming_session_key(),
-            AsrStreamingSessionKey::new(route.model, TurnId(7), Some(SegmentId(4)))
+            AsrStreamingSessionKey::new(route.model, Some(SegmentId(4)))
         );
     }
 
@@ -298,6 +300,7 @@ mod tests {
             source_audio: vec![0.0; 10],
             source_vad_results: Vec::new(),
             close_reason: None,
+            queued_at: std::time::Instant::now(),
             created_at_frame: VadFrameIndex(1),
         };
         let key_a = source_a.streaming_session_key();

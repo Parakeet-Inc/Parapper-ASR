@@ -15,16 +15,32 @@ use crate::{
 
 impl RecognitionSession {
     pub fn complete_turn_without_grammar(&mut self, turn_id: u64) {
-        if self.defer_finalization_if_blocked(PendingFinalization::new(turn_id)) {
-            return;
-        }
-        self.finalize_turn_now(turn_id);
+        self.request_confirmation(PendingFinalization::new(turn_id));
     }
 
     fn finalize_turn_now(&mut self, turn_id: u64) {
-        self.emit_stale_turn_finals(turn_id);
-        self.emit_turn_output(turn_id, true);
-        self.clear_open_turn();
+        self.emit_turn_output_unchecked(turn_id, true);
+        if self.turn_store.open_turn_id == Some(turn_id) {
+            self.clear_open_turn();
+        }
+    }
+
+    pub(crate) fn request_confirmation(&mut self, request: PendingFinalization) -> bool {
+        if request.reason == crate::runtime::ConfirmationReason::Detector
+            && self.turn_store.open_turn_id == Some(request.turn_id())
+        {
+            // A detector Complete closes the previous Continue boundary. Audio
+            // already linked to this Turn still blocks below; independent roots do not.
+            self.turn_store.open_turn_accepts_root_segment = false;
+        }
+        if self
+            .pending
+            .finalization
+            .is_none_or(|pending| pending.turn_id() <= request.turn_id())
+        {
+            self.pending.finalization = Some(request);
+        }
+        self.process_pending_finalization_if_ready()
     }
 
     #[must_use]
@@ -39,6 +55,22 @@ impl RecognitionSession {
         &mut self,
         turn_id: u64,
         purpose: RerecognitionPurpose,
+    ) -> bool {
+        let queued_at = self
+            .pending
+            .finalization
+            .filter(|pending| pending.turn_id() == turn_id)
+            .map(|pending| pending.queued_at)
+            .or_else(|| self.pending.turn_check.map(|pending| pending.queued_at))
+            .unwrap_or_else(std::time::Instant::now);
+        self.dispatch_rerecognition_for_turn_if_idle_since(turn_id, purpose, queued_at)
+    }
+
+    pub(crate) fn dispatch_rerecognition_for_turn_if_idle_since(
+        &mut self,
+        turn_id: u64,
+        purpose: RerecognitionPurpose,
+        queued_at: std::time::Instant,
     ) -> bool {
         if self.requests.in_flight_request.is_some() {
             return false;
@@ -87,8 +119,9 @@ impl RecognitionSession {
         );
         let range = self
             .turn_store
-            .audio_ranges
+            .frozen_timeout_ranges
             .get(&turn_id)
+            .or_else(|| self.turn_store.audio_ranges.get(&turn_id))
             .copied()
             .unwrap_or_else(|| {
                 AudioRange::new(
@@ -102,7 +135,8 @@ impl RecognitionSession {
             range,
             first_segment_id.map(SegmentId),
             latest_segment_id.map(SegmentId),
-        );
+        )
+        .with_source_session(self.source_session().clone());
         let request = AsrRequest {
             request_id: AsrRequestId(self.take_next_request_id()),
             kind: AsrTaskKind::Rerecognition,
@@ -114,6 +148,7 @@ impl RecognitionSession {
             source_audio: Vec::new(),
             source_vad_results: Vec::new(),
             close_reason: None,
+            queued_at,
             created_at_frame: VadFrameIndex(self.counters.next_vad_frame_index),
         };
         let in_flight = AsrInFlight::from(&request);
@@ -176,6 +211,10 @@ impl RecognitionSession {
     }
 
     pub fn keep_turn_open(&mut self, turn_id: u64, emit_interim: bool) {
+        if self.turn_store.frozen_timeout_ranges.contains_key(&turn_id) {
+            self.complete_turn_without_grammar(turn_id);
+            return;
+        }
         self.turn_store.open_turn_id = Some(turn_id);
         self.turn_store.open_turn_accepts_root_segment = true;
         self.reset_open_turn_timeout_origin();
@@ -185,10 +224,7 @@ impl RecognitionSession {
     }
 
     pub fn finalize_timeout_turn_after_rerecognition(&mut self, turn_id: u64) {
-        if self.defer_finalization_if_blocked(PendingFinalization::new(turn_id)) {
-            return;
-        }
-        self.finalize_turn_now(turn_id);
+        self.request_confirmation(PendingFinalization::new(turn_id));
     }
 
     pub fn clear_open_turn(&mut self) {
@@ -231,19 +267,13 @@ impl RecognitionSession {
             silence::Action::PromotePendingInterim => {
                 self.promote_pending_interim_to_completion_for_turn_check(previous_segment_id)
             }
-            silence::Action::RefreshRouteThenDispatchRerecognition {
-                turn_id,
-                purpose,
-                fallback_complete_without_grammar,
-            } => {
+            silence::Action::RefreshRouteThenDispatchRerecognition { turn_id, purpose } => {
                 self.refresh_turn_route_with_sli(turn_id);
                 if self.dispatch_rerecognition_for_turn_if_idle(turn_id, purpose) {
                     true
-                } else if fallback_complete_without_grammar {
-                    self.complete_turn_without_grammar(turn_id);
-                    true
                 } else {
-                    false
+                    self.finalize_empty_turn(turn_id, crate::EmptyFinalReason::SubmissionFailed);
+                    true
                 }
             }
             silence::Action::CompleteWithoutGrammar { turn_id } => {
@@ -273,6 +303,10 @@ impl RecognitionSession {
             return false;
         };
         segment.reason = SegmentCloseReason::EndSilenceReached;
+        segment.queued_at = self
+            .pending
+            .turn_check
+            .map_or_else(std::time::Instant::now, |pending| pending.queued_at);
         self.dispatch_next_asr_request_if_idle();
         self.requests.in_flight_request.is_some()
     }
@@ -290,7 +324,7 @@ impl RecognitionSession {
             .take(candidate_index)
             .all(|segment| {
                 segment.kind() == AsrTaskKind::InterimDisplay
-                    && segment.turn_id() == candidate.turn_id()
+                    && segment.first_segment_id() == candidate.first_segment_id()
                     && candidate.range.contains(segment.range)
             });
         preceding_segments_are_covered.then_some(candidate_index)
@@ -326,6 +360,14 @@ impl RecognitionSession {
     }
 
     pub fn emit_turn_output(&mut self, turn_id: u64, is_final: bool) {
+        if is_final {
+            self.complete_turn_without_grammar(turn_id);
+        } else {
+            self.emit_turn_output_unchecked(turn_id, false);
+        }
+    }
+
+    fn emit_turn_output_unchecked(&mut self, turn_id: u64, is_final: bool) {
         let Some(turn) = self.turn_store.turns.get(&turn_id) else {
             if is_final {
                 self.finalize_turn_audio_range(turn_id);
@@ -346,7 +388,7 @@ impl RecognitionSession {
             let output_sequence =
                 take_next_output_sequence(&mut self.counters.next_output_sequence);
             self.finalize_turn_audio_range(turn_id);
-            self.turn_store.finalized_turns.insert(turn_id);
+            self.turn_store.closed_turns.insert(turn_id);
             self.turn_store.streaming_interim_ranges.remove(&turn_id);
             let Some(turn) = self.turn_store.turns.remove(&turn_id) else {
                 return;
@@ -387,17 +429,69 @@ impl RecognitionSession {
         self.io.output_sink.emit(output);
     }
 
+    // Preserve the existing final contract even when authoritative ASR has no text.
+    // Keep the reason in logs only; never promote the draft or invent a new Turn.
+    pub(crate) fn finalize_empty_turn(&mut self, turn_id: u64, reason: crate::EmptyFinalReason) {
+        if self.turn_store.closed_turns.contains(&turn_id) {
+            return;
+        }
+        let Some(turn) = self.turn_store.turns.get(&turn_id) else {
+            return;
+        };
+        let draft = turn.draft();
+        let route = draft
+            .route
+            .unwrap_or_else(|| RecognitionRoute::from_model(self.config.asr.model));
+        let source = draft.source_meta_for_source(
+            self.source_identity(),
+            self.counters.turn_session_id,
+            turn_id,
+            self.counters.next_output_sequence,
+        );
+        let meta = crate::RecognizedTextMeta::replace_turn(draft.event_id.clone(), source, true);
+        let output = crate::RecognizedTextOutput::from_route(
+            draft.full_audio.clone(),
+            String::new(),
+            route,
+            draft.detected_language.clone(),
+            meta,
+            draft.processing_millis,
+        );
+        take_next_output_sequence(&mut self.counters.next_output_sequence);
+        let source_session = self.source_session().clone();
+        self.pending.asr_segments.retain(|segment| {
+            self.turn_store
+                .resolve_candidate(&source_session, Some(segment.first_segment_id()))
+                != Some(TurnId(turn_id))
+        });
+        if self
+            .pending
+            .finalization
+            .is_some_and(|pending| pending.turn_id() == turn_id)
+        {
+            self.pending.finalization = None;
+        }
+        if self.turn_store.open_turn_id == Some(turn_id) {
+            self.pending.turn_check = None;
+            self.clear_open_turn();
+        }
+        self.cleanup_final_turn_state(turn_id);
+        *self.turn_store.revisions.entry(turn_id).or_insert(0) += 1;
+        log::info!(
+            "Turn finalized with empty text source={source_session:?} turn={turn_id} reason={reason:?}"
+        );
+        self.io.output_sink.emit(output);
+    }
+
     fn cleanup_final_turn_state(&mut self, turn_id: u64) {
-        self.turn_store.finalized_turns.insert(turn_id);
-        self.turn_store
-            .pending_new_turns
-            .retain(|_, pending_turn_id| *pending_turn_id != turn_id);
+        self.turn_store.closed_turns.insert(turn_id);
         self.turn_store.streaming_interim_ranges.remove(&turn_id);
         self.finalize_turn_audio_range(turn_id);
         self.turn_store.turns.remove(&turn_id);
     }
 
     fn finalize_turn_audio_range(&mut self, turn_id: u64) {
+        self.turn_store.frozen_timeout_ranges.remove(&turn_id);
         if let Some(range) = self.turn_store.audio_ranges.remove(&turn_id) {
             self.turn_store.confirmed_until_sample =
                 self.turn_store.confirmed_until_sample.max(range.end_sample);
@@ -421,20 +515,50 @@ impl RecognitionSession {
             }
             timeout::Action::Timeout { turn_id } => turn_id,
         };
-        if self.config.uses_deferred_turn_completion() && {
-            self.refresh_turn_route_with_sli(turn_id);
-            self.dispatch_rerecognition_for_turn_if_idle(
-                turn_id,
-                RerecognitionPurpose::TimeoutFinal,
-            )
-        } {
-            return true;
+        let mut request = PendingFinalization::new(turn_id);
+        request.reason = crate::runtime::ConfirmationReason::Timeout;
+        request.needs_asr = self.rerecognition_purpose_after_completion().is_some();
+        // Seal membership now, including already queued audio of the continuing Turn.
+        // New roots arriving while the worker is busy must not join this Turn.
+        let source = self.source_session().clone();
+        let accepts_roots = self.turn_store.open_turn_accepts_root_segment;
+        let mut range = self.turn_store.audio_ranges.get(&turn_id).copied();
+        let candidates = self
+            .pending
+            .asr_segments
+            .iter()
+            .map(|segment| {
+                let segment_id = Some(segment.first_segment_id());
+                (
+                    segment_id,
+                    segment.range,
+                    self.turn_store.resolve_candidate(&source, segment_id),
+                )
+            })
+            .chain(self.requests.in_flight_request.iter().map(|request| {
+                (
+                    request.target.first_segment_id,
+                    request.target.range,
+                    self.turn_store.resolve_target(&request.target),
+                )
+            }))
+            .collect::<Vec<_>>();
+        for (segment_id, candidate_range, owner) in candidates {
+            if owner == Some(TurnId(turn_id)) || (owner.is_none() && accepts_roots) {
+                self.turn_store
+                    .pending_new_turns
+                    .insert((source.clone(), segment_id), turn_id);
+                range = Some(range.map_or(candidate_range, |range| range.merge(candidate_range)));
+            }
         }
-        if self.defer_finalization_if_blocked(PendingFinalization::new(turn_id)) {
-            return true;
+        if let Some(range) = range {
+            self.turn_store.frozen_timeout_ranges.insert(turn_id, range);
+            log::debug!(
+                "Timeout audio boundary frozen source={source:?} turn={turn_id} range={range:?}"
+            );
         }
-        self.finalize_timeout_turn_after_rerecognition(turn_id);
-        true
+        self.clear_open_turn();
+        self.request_confirmation(request)
     }
 
     #[must_use]
@@ -454,38 +578,90 @@ impl RecognitionSession {
         if self.finalization_is_blocked(action.turn_id()) {
             return false;
         }
+        let mut ids: Vec<_> = self
+            .turn_store
+            .turns
+            .keys()
+            .copied()
+            .filter(|id| *id <= action.turn_id())
+            .collect();
+        ids.sort_unstable();
+        for turn_id in ids {
+            let interim_only = self.turn_store.turns[&turn_id]
+                .draft()
+                .route
+                .is_some_and(|route| route.model.is_interim_only());
+            if interim_only || (turn_id == action.turn_id() && action.needs_asr) {
+                if self.requests.in_flight_request.is_some() {
+                    return false;
+                }
+                self.refresh_turn_route_with_sli(turn_id);
+                log::debug!(
+                    "Confirmation ASR requested source={:?} turn={turn_id} reason={:?}",
+                    self.source_session(),
+                    action.reason
+                );
+                if !self.dispatch_rerecognition_for_turn_if_idle(
+                    turn_id,
+                    RerecognitionPurpose::TimeoutFinal,
+                ) {
+                    self.finalize_empty_turn(turn_id, crate::EmptyFinalReason::SubmissionFailed);
+                }
+                return true;
+            }
+            self.finalize_turn_now(turn_id);
+        }
         self.pending.finalization = None;
-        self.finalize_turn_now(action.turn_id());
-        true
-    }
-
-    fn defer_finalization_if_blocked(&mut self, action: PendingFinalization) -> bool {
-        if !self.finalization_is_blocked(action.turn_id()) {
-            return false;
-        }
-        // Finalization is intentionally deferred globally, not just during shutdown:
-        // late ASR for the same or an older turn can still extend the text and saved audio.
-        // Keep the newest blocked turn because finalizing it also sweeps stale older turns.
-        if self
-            .pending
-            .finalization
-            .is_some_and(|pending| pending.turn_id() >= action.turn_id())
-        {
-            return true;
-        }
-        self.pending.finalization = Some(action);
         true
     }
 
     fn finalization_is_blocked(&self, turn_id: u64) -> bool {
+        let unresolved_blocks =
+            |range: crate::transcription::task::AudioRange, mut previous: Option<u64>| {
+                // Follow the actual segment chain: the continuation of an unassigned
+                // next root belongs with that root, not automatically with this Turn.
+                for _ in 0..=self.pending.asr_segments.len() {
+                    let Some(segment_id) = previous else {
+                        return (self.turn_store.open_turn_accepts_root_segment
+                            && self.turn_store.open_turn_id.is_some_and(|id| id <= turn_id))
+                            || self.turn_store.audio_ranges.get(&turn_id).is_none_or(
+                                |turn_range| range.end_sample <= turn_range.end_sample,
+                            );
+                    };
+                    if let Some(id) = self
+                        .turn_store
+                        .resolve_candidate(self.source_session(), Some(SegmentId(segment_id)))
+                    {
+                        return id.0 <= turn_id;
+                    }
+                    let Some(parent) = self
+                        .pending
+                        .asr_segments
+                        .iter()
+                        .find(|segment| segment.segment_id == segment_id)
+                    else {
+                        return true;
+                    };
+                    previous = parent.previous_segment_id;
+                }
+                true
+            };
         self.requests
             .in_flight_request
             .as_ref()
-            .is_some_and(|request| request.target.turn_id.0 <= turn_id)
-            || self
-                .pending
-                .asr_segments
-                .iter()
-                .any(|segment| segment.turn_id().0 <= turn_id)
+            .is_some_and(|request| {
+                self.turn_store.resolve_target(&request.target).map_or_else(
+                    || unresolved_blocks(request.target.range, None),
+                    |id| id.0 <= turn_id,
+                )
+            })
+            || self.pending.asr_segments.iter().any(|segment| {
+                self.turn_store
+                    .resolve_candidate(self.source_session(), Some(segment.first_segment_id()))
+                    .map_or_else(
+                        || unresolved_blocks(segment.range, segment.previous_segment_id),
+                        |id| id.0 <= turn_id,
+                    )
+            })
     }
 }

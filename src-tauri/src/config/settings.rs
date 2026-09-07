@@ -946,7 +946,7 @@ impl Default for SegmentationConfig {
 impl Default for TurnConfig {
     fn default() -> Self {
         Self {
-            detector: TurnDetector::Simple,
+            detector: TurnDetector::Morph,
             interim_result_enabled: true,
             interim_result_silence_ms: 96,
             check_silence_ms: 320,
@@ -1073,7 +1073,9 @@ impl ParapperConfig {
             .device_name
             .clone_from(&profile.input.device_name);
         config.input.volume_db = input_volume_percent_to_db(profile.input.volume_percent);
-        config.input.muted = profile.input.muted;
+        // Zero volume gates audio exactly like explicit mute; keep the saved
+        // mute flag independent so raising volume restores an unmuted lane.
+        config.input.muted = profile.input.muted || profile.input.volume_percent == 0;
         config.noise_cancellation = profile.noise_cancellation.clone();
         config.segmentation = profile.segmentation.clone();
         config.turn = profile.turn.clone();
@@ -1086,10 +1088,20 @@ impl ParapperConfig {
         profile_id: &str,
     ) -> Result<DeliveryRouteSnapshot> {
         let profile = self.resolved_stt_profile(profile_id)?;
-        profile.delivery_profile_id.as_deref().map_or_else(
+        let mut route = profile.delivery_profile_id.as_deref().map_or_else(
             || Ok(self.legacy_delivery_route()),
             |id| self.delivery_route_for_profile(id),
-        )
+        )?;
+        self.apply_shared_processing_rules(&mut route);
+        Ok(route)
+    }
+
+    /// STT profiles share translation and TTS; only delivery destinations
+    /// retain their profile-specific routing and enable switches.
+    pub(crate) fn apply_shared_processing_rules(&self, route: &mut DeliveryRouteSnapshot) {
+        let shared = self.legacy_delivery_route();
+        route.translation_mapping_ids = shared.translation_mapping_ids;
+        route.speech_mapping_ids = shared.speech_mapping_ids;
     }
 
     #[cfg(test)]
@@ -1159,8 +1171,8 @@ impl ParapperConfig {
         })
     }
 
-    /// Produces the per-source session configuration used by the runtime pool
-    /// boundary. It never substitutes the global flat model for a
+    /// Produces the per-source session configuration used by the Phase 4
+    /// runtime pool boundary. It never substitutes the global flat model for a
     /// missing runtime reference.
     pub fn with_asr_route_for_source(&self, source_id: &str) -> Result<Self> {
         let route = self.resolved_asr_route_for_source(source_id)?;
@@ -1595,6 +1607,17 @@ impl ParapperConfig {
         normalize_delivery_profiles(&mut self.delivery_profiles);
         normalize_http_delivery_profiles(&mut self.http_delivery_profiles);
         normalize_stt_profiles(&mut self.stt_profiles);
+        if !self.stt_profiles.is_empty() {
+            let shared = self.legacy_delivery_route();
+            for profile in &mut self.delivery_profiles {
+                profile
+                    .translation_mapping_ids
+                    .clone_from(&shared.translation_mapping_ids);
+                profile
+                    .speech_mapping_ids
+                    .clone_from(&shared.speech_mapping_ids);
+            }
+        }
         self.asr.num_threads = self.asr.num_threads.max(0);
         self = self.normalized_for_platform();
         self.migrate_explicit_delivery_profiles_from_legacy();
@@ -1727,7 +1750,15 @@ impl ParapperConfig {
             if !profile_ids.insert(profile.id.as_str()) {
                 bail!("delivery profile ids must be unique");
             }
-            for mapping_id in &profile.translation_mapping_ids {
+            // In STT-profile mode these are legacy snapshots, rebuilt from
+            // the common rules during normalization. Deleted rules must not
+            // prevent saving the common settings. Explicit capture routes
+            // still validate their independently configured rule references.
+            for mapping_id in profile
+                .translation_mapping_ids
+                .iter()
+                .filter(|_| self.stt_profiles.is_empty())
+            {
                 validate_non_empty("delivery profile translation mapping id", mapping_id)?;
                 if !translation_mapping_ids.contains(mapping_id.as_str()) {
                     bail!(
@@ -1736,7 +1767,11 @@ impl ParapperConfig {
                     );
                 }
             }
-            for mapping_id in &profile.speech_mapping_ids {
+            for mapping_id in profile
+                .speech_mapping_ids
+                .iter()
+                .filter(|_| self.stt_profiles.is_empty())
+            {
                 validate_non_empty("delivery profile speech mapping id", mapping_id)?;
                 if !speech_mapping_ids.contains(mapping_id.as_str()) {
                     bail!(
@@ -2150,15 +2185,6 @@ fn validate_asr_hotwords(hotwords: &[AsrHotword]) -> Result<()> {
             );
         }
     }
-    for (short_index, (short, short_surface)) in paths.iter().enumerate() {
-        for (long_index, (long, long_surface)) in paths.iter().enumerate() {
-            if short_index != long_index && short.len() < long.len() && long.starts_with(short) {
-                bail!(
-                    "ASR hotword path for {short_surface:?} is a terminal prefix of {long_surface:?}"
-                );
-            }
-        }
-    }
     Ok(())
 }
 
@@ -2276,6 +2302,17 @@ mod tests {
         SttProfileDisplayColor, SttProfileInputConfig, TranslationBackend, TranslationLanguage,
         TranslationMapping, TurnConfig, TurnDetector, TurnDetectorClass, TurnDetectorModel,
     };
+
+    #[test]
+    fn default_config_uses_morph_without_requiring_namo_models() {
+        let config = ParapperConfig::default().normalized();
+        assert_eq!(config.turn.detector, TurnDetector::Morph);
+        assert!(config.requires_japanese_morph_analyzer());
+        assert_eq!(
+            config.required_namo_turn_detector_languages(),
+            Vec::<AsrLanguage>::new()
+        );
+    }
 
     #[test]
     fn default_config_uses_desktop_audio_without_opening_an_external_listener() {
@@ -2722,7 +2759,7 @@ mod tests {
     }
 
     #[test]
-    fn hotword_validation_rejects_terminal_prefixes_even_for_the_same_surface() {
+    fn hotword_validation_accepts_terminal_prefixes_even_for_the_same_surface() {
         let mut config = ParapperConfig::default();
         config.asr.hotwords = vec![AsrHotword {
             surface: "東京".to_string(),
@@ -2730,7 +2767,10 @@ mod tests {
             score: None,
         }];
 
-        assert!(config.validate().is_err());
+        config.validate().unwrap();
+        let restored: ParapperConfig =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(restored.asr.hotwords, config.asr.hotwords);
     }
 
     #[test]
@@ -2956,10 +2996,10 @@ mod tests {
 
         let loaded = ParapperConfig::load(&path)
             .expect("an older beta STT profile should remain usable after fields are added");
-        assert_eq!(
-            loaded.stt_profiles,
-            vec![stt_profile("profile-1", "Profile 1", None, None, 0)]
-        );
+        let mut expected = stt_profile("profile-1", "Profile 1", None, None, 0);
+        // An explicitly saved detector must survive a change to app defaults.
+        expected.turn.detector = TurnDetector::Simple;
+        assert_eq!(loaded.stt_profiles, vec![expected]);
         let _ = fs::remove_file(path);
     }
 
@@ -3415,7 +3455,8 @@ mod tests {
 
     #[test]
     fn disabled_stt_profiles_do_not_require_turn_detector_assets() {
-        let enabled = stt_profile("enabled", "Enabled", None, None, 0);
+        let mut enabled = stt_profile("enabled", "Enabled", None, None, 0);
+        enabled.turn.detector = TurnDetector::Simple;
         let mut disabled = stt_profile("disabled", "Disabled", Some("host"), Some("id"), 0);
         disabled.enabled = false;
         disabled.turn.detector = TurnDetector::Namo;
@@ -5066,6 +5107,71 @@ mod tests {
                 .to_string()
                 .contains("multiple STT profiles require device host and id")
         );
+    }
+
+    #[test]
+    fn second_stt_profile_uses_added_shared_translation_and_tts_rules_and_allows_their_removal() {
+        let mut first = stt_profile("first", "First", Some("host"), Some("device"), 0);
+        first.delivery_profile_id = Some("shared".to_owned());
+        let mut second = stt_profile("second", "Second", Some("host"), Some("device"), 1);
+        second.delivery_profile_id = Some("shared".to_owned());
+        second.neo_http_enabled = false;
+        second.developer_http_enabled = false;
+        let mut config = ParapperConfig {
+            stt_profiles: vec![first, second],
+            delivery_profiles: vec![DeliveryProfileConfig {
+                id: "shared".to_owned(),
+                gui_enabled: true,
+                translation_mapping_ids: vec!["old-translation".to_owned()],
+                speech_mapping_ids: vec!["old-speech".to_owned()],
+                http_profile_ids: Vec::new(),
+                neo_text_enabled: true,
+            }],
+            ..ParapperConfig::default()
+        };
+        config.translation.mappings = serde_json::from_value(serde_json::json!([
+            {"id": "old-translation", "source_asr_model": null, "backend": "local", "source_lang": "ja", "target_lang": "en"},
+            {"id": "added-translation", "source_asr_model": null, "backend": "local", "source_lang": "en", "target_lang": "ja"}
+        ])).expect("translation rules");
+        config.speech.mappings = serde_json::from_value(serde_json::json!([
+            {"id": "old-speech", "source_kind": "recognition", "backend": "ync", "talker": "voice", "volume": 1.0},
+            {"id": "added-speech", "source_kind": "translation", "backend": "ync", "talker": "voice", "target_lang": "en", "volume": 1.0}
+        ])).expect("speech rules");
+
+        // Existing saved routes predate rules added in the common settings UI.
+        // Removing a rule must also work before config normalization on save.
+        for remove_old_rules in [false, true] {
+            if remove_old_rules {
+                config.translation.mappings.remove(0);
+                config.speech.mappings.remove(0);
+            }
+            config
+                .validate()
+                .expect("shared rule edits must remain valid");
+            for id in ["first", "second"] {
+                let expected = super::DeliveryRouteSnapshot {
+                    profile_id: "shared".to_owned(),
+                    neo_text_enabled: true,
+                    ..config.legacy_delivery_route()
+                };
+                assert_eq!(
+                    config.resolved_delivery_route_for_stt_profile(id).unwrap(),
+                    expected
+                );
+            }
+            assert!(config.neo_http_enabled_for_source("first"));
+            assert!(!config.neo_http_enabled_for_source("second"));
+            assert!(config.developer_http_enabled_for_source("first"));
+            assert!(!config.developer_http_enabled_for_source("second"));
+            let mut expected_profile = config.delivery_profiles[0].clone();
+            expected_profile.translation_mapping_ids =
+                config.legacy_delivery_route().translation_mapping_ids;
+            expected_profile.speech_mapping_ids = config.legacy_delivery_route().speech_mapping_ids;
+            assert_eq!(
+                config.clone().normalized().delivery_profiles,
+                vec![expected_profile]
+            );
+        }
     }
 
     #[test]

@@ -3024,6 +3024,70 @@ mod tests {
     }
 
     #[test]
+    fn dag_scores_short_name_at_eos_and_replaces_it_when_full_name_completes() {
+        let graph = HotwordContextGraph::from_token_paths_with_phrase_multiplier(
+            [(vec![0], 10.0), (vec![0, 1], 100.0), (vec![1], 5.0)]
+                .into_iter()
+                .enumerate()
+                .map(|(entry_id, (tokens, multiplier))| HotwordTokenPath {
+                    tokens,
+                    entry_id,
+                    surface: format!("name-{entry_id}"),
+                    kind: HotwordPathKind::Surface,
+                    phrase_score: Some(multiplier),
+                })
+                .collect(),
+            100.0,
+        )
+        .unwrap();
+        let config = FusedTdtDagConfig {
+            beam_size: 1,
+            max_symbols_per_step: 10,
+            duration_expansion: FusedTdtDurationExpansion::Argmax,
+        };
+        for (tokens, expected_bonus) in [(vec![0], 10.0_f32.ln()), (vec![0, 1], 100.0_f32.ln())] {
+            let values: Vec<_> = tokens.iter().map(|&token| logits(token, 1)).collect();
+            let frames = vec![0.0; tokens.len()];
+            let mut baseline_network = ScriptedNetwork {
+                logits: values.clone(),
+                calls: 0,
+            };
+            let baseline = variable_width_dag_fused_tdt(
+                &mut baseline_network,
+                &frames,
+                frames.len(),
+                1,
+                2,
+                config,
+            )
+            .unwrap();
+            let mut network = ScriptedNetwork {
+                logits: values,
+                calls: 0,
+            };
+            let biased = variable_width_dag_fused_tdt_with_hotwords(
+                &mut network,
+                &frames,
+                frames.len(),
+                1,
+                2,
+                config,
+                &graph,
+            )
+            .unwrap();
+            assert_eq!(biased.hypotheses[0].token_ids, tokens);
+            assert_eq!(
+                biased.hypotheses[0].timestamps,
+                baseline.hypotheses[0].timestamps
+            );
+            assert!(
+                (biased.hypotheses[0].score - baseline.hypotheses[0].score - expected_bonus).abs()
+                    < 1e-5
+            );
+        }
+    }
+
+    #[test]
     fn completed_reading_path_is_rendered_as_the_registered_kanji_surface() {
         let graph = HotwordContextGraph::from_token_paths_with_phrase_multiplier(
             vec![HotwordTokenPath {

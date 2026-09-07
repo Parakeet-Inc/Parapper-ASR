@@ -1,6 +1,6 @@
 # recognitionモジュール俯瞰
 
-recognitionは、再利用可能なSTT coreとdesktop host adapterの2層で構成する。
+Phase 8完了後のrecognitionは、再利用可能なSTT coreとdesktop host adapterの2層で読む。
 
 ```text
 crates/parapper-stt-engine/src/

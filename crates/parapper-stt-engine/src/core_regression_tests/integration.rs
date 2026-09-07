@@ -1,5 +1,280 @@
 use super::*;
 
+#[test]
+fn final_asr_empty_or_error_emits_empty_final_without_retry_or_late_revival_and_next_turn_can_confirm()
+ {
+    let mut builder = RecognitionSessionTestBuilder::new()
+        .asr_model(AsrModel::NemoParakeetTdt0_6BV2Int8)
+        .interim_asr_model(AsrModel::NemotronSpeechStreamingEn0_6B320MsInt8)
+        .turn_detector(TurnDetector::Morph)
+        .rerecognize_full_on_complete(true)
+        .interim_display(true)
+        .vad_interval_ms(32)
+        .segment_start_speech_ms(64)
+        .turn_check_silence_ms(256);
+    let asr = builder.use_manual_asr();
+    let outputs = builder.use_recording_phrase_sink();
+    let (mut runtime, _) = builder.build();
+    let mut final_requests = Vec::new();
+    for utterance in 0..3 {
+        // Real segmenter events and timeout ticks; only model responses are mocked.
+        for frame in 0..160 {
+            runtime.push_vad_frame(&[if frame < 40 { 1.0 } else { 0.0 }; 512], vad(frame < 40));
+            if let Some(request) = asr.submitted_requests().first().cloned() {
+                if request.kind == AsrTaskKind::Rerecognition {
+                    final_requests.push(request.clone());
+                    if utterance == 1 {
+                        asr.submitted.lock().unwrap().pop_front();
+                        asr.fail_request(&request);
+                    } else {
+                        asr.complete_next_with_text(if utterance == 0 {
+                            ""
+                        } else {
+                            "Confirmed English."
+                        });
+                    }
+                } else {
+                    asr.complete_next_with_text("Draft English");
+                }
+            }
+            runtime.step();
+        }
+        if utterance < 2 {
+            let late = final_requests.last().unwrap();
+            asr.complete_request_with_text(late, "Late result must not revive finalized text");
+            runtime.step();
+        }
+    }
+    let outputs = outputs.lock().unwrap();
+    assert_eq!(
+        outputs
+            .iter()
+            .filter(|output| output.is_final)
+            .map(|output| (
+                output.turn_id,
+                output.text.as_str(),
+                output.is_final,
+                output.update_mode
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (1, "", true, crate::RecognizedTextUpdateMode::Replace),
+            (2, "", true, crate::RecognizedTextUpdateMode::Replace),
+            (
+                3,
+                "Confirmed English.",
+                true,
+                crate::RecognizedTextUpdateMode::Replace,
+            ),
+        ]
+    );
+    assert_eq!(
+        final_requests
+            .iter()
+            .filter(|request| request
+                .target
+                .allocated_turn_id()
+                .is_some_and(|id| id.0 <= 2))
+            .count(),
+        2,
+        "empty final turns receive exactly one final ASR attempt each"
+    );
+    assert!(!runtime.has_pending_work());
+}
+
+#[test]
+fn speech_after_timeout_keeps_the_frozen_final_and_preserves_next_turn_audio() {
+    for final_text in ["", "First phrase."] {
+        let mut builder = RecognitionSessionTestBuilder::new()
+            .asr_model(AsrModel::NemoParakeetTdt0_6BV2Int8)
+            .interim_asr_model(AsrModel::NemotronSpeechStreamingEn0_6B320MsInt8)
+            .turn_detector(TurnDetector::Morph)
+            .rerecognize_full_on_complete(true)
+            .interim_display(true)
+            .vad_interval_ms(32)
+            .segment_start_speech_ms(64)
+            .turn_check_silence_ms(256);
+        let asr = builder.use_manual_asr();
+        let outputs = builder.use_recording_phrase_sink();
+        let (mut runtime, _) = builder.build();
+        // Keep the first incomplete phrase open, then let silence request timeout ASR.
+        for frame in 0..100 {
+            runtime.push_vad_frame(&[if frame < 40 { 1.0 } else { 0.0 }; 512], vad(frame < 40));
+            if let Some(request) = asr.submitted_requests().first() {
+                if request.kind == AsrTaskKind::Rerecognition
+                    && runtime.requests.pending_rerecognition_purpose
+                        == Some(crate::turn::RerecognitionPurpose::TimeoutFinal)
+                {
+                    break;
+                }
+                asr.complete_next_with_text("First phrase");
+            }
+            runtime.step();
+        }
+        assert_eq!(asr.submitted_requests()[0].kind, AsrTaskKind::Rerecognition);
+        assert_eq!(
+            runtime.requests.pending_rerecognition_purpose,
+            Some(crate::turn::RerecognitionPurpose::TimeoutFinal)
+        );
+        // A new SegmentStarted/Extended belongs to the next Turn after timeout.
+        let frozen_request = asr.submitted_requests()[0].clone();
+        for _ in 0..10 {
+            runtime.push_vad_frame(&[2.0; 512], vad(true));
+            runtime.step();
+        }
+        asr.complete_next_with_text(final_text);
+        runtime.step();
+        assert_eq!(
+            outputs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|output| output.is_final)
+                .map(|output| (output.turn_id, output.text.clone()))
+                .collect::<Vec<_>>(),
+            vec![(1, final_text.to_string())]
+        );
+        assert!(runtime.turn_store.closed_turns.contains(&1));
+        assert!(runtime.counters.global_sample_cursor > frozen_request.target.range.end_sample.0);
+        for frame in 0..160 {
+            runtime.push_vad_frame(&[if frame < 30 { 2.0 } else { 0.0 }; 512], vad(frame < 30));
+            if !asr.submitted_requests().is_empty() {
+                asr.complete_next_with_text("Continued speech.");
+            }
+            runtime.step();
+        }
+        assert_eq!(
+            outputs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|output| output.is_final)
+                .map(|output| (output.turn_id, output.text.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (1, final_text.to_string()),
+                (2, "Continued speech.".to_string())
+            ]
+        );
+        assert!(!runtime.has_pending_work());
+        let outputs = outputs.lock().unwrap();
+        let finals = outputs
+            .iter()
+            .filter(|output| output.is_final)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            finals[0]
+                .phrase
+                .iter()
+                .filter(|sample| sample.to_bits() == 1.0_f32.to_bits())
+                .count(),
+            40 * 512
+        );
+        assert!(!finals[0].phrase.contains(&2.0));
+        assert_eq!(
+            finals[1]
+                .phrase
+                .iter()
+                .filter(|sample| sample.to_bits() == 2.0_f32.to_bits())
+                .count(),
+            40 * 512
+        );
+        assert!(!finals[1].phrase.contains(&1.0));
+    }
+}
+
+#[test]
+fn timeout_while_interim_is_in_flight_keeps_queued_audio_and_separates_resumed_speech() {
+    let mut builder = RecognitionSessionTestBuilder::new()
+        .asr_model(AsrModel::NemoParakeetTdt0_6BV2Int8)
+        .interim_asr_model(AsrModel::NemotronSpeechStreamingEn0_6B320MsInt8)
+        .turn_detector(TurnDetector::Morph)
+        .rerecognize_full_on_complete(true)
+        .interim_display(true)
+        .vad_interval_ms(32)
+        .segment_start_speech_ms(64)
+        .turn_check_silence_ms(256);
+    let asr = builder.use_manual_asr();
+    let outputs = builder.use_recording_phrase_sink();
+    let (mut runtime, _) = builder.build();
+    let mut first_response = false;
+    // Actual Started/Extended/Closed events. Leave subsequent ASR in flight,
+    // so the timeout must preserve already captured but undecoded audio.
+    for frame in 0..120 {
+        runtime.push_vad_frame(&[if frame < 40 { 1.0 } else { 0.0 }; 512], vad(frame < 40));
+        if !first_response && !asr.submitted_requests().is_empty() {
+            asr.complete_next_with_text("First phrase");
+            first_response = true;
+        }
+        runtime.step();
+        if runtime.turn_store.frozen_timeout_ranges.contains_key(&1) {
+            break;
+        }
+    }
+    let boundary = *runtime
+        .turn_store
+        .frozen_timeout_ranges
+        .get(&1)
+        .expect("timeout must seal the busy Turn");
+    assert_eq!(
+        asr.submitted_requests()[0].kind,
+        AsrTaskKind::InterimDisplay
+    );
+    for _ in 0..10 {
+        runtime.push_vad_frame(&[2.0; 512], vad(true));
+        runtime.step();
+    }
+    let mut first_final_request = None;
+    for frame in 0..180 {
+        runtime.push_vad_frame(&[if frame < 30 { 2.0 } else { 0.0 }; 512], vad(frame < 30));
+        if let Some(request) = asr.submitted_requests().first().cloned() {
+            let old_turn = request.target.range.end_sample <= boundary.end_sample;
+            if old_turn && request.kind == AsrTaskKind::Rerecognition {
+                assert_eq!(request.target.range, boundary);
+                first_final_request = Some(request.clone());
+            }
+            asr.complete_next_with_text(if old_turn {
+                "First phrase."
+            } else {
+                "Next phrase."
+            });
+        }
+        runtime.step();
+    }
+    let request = first_final_request.expect("the frozen audio must reach final ASR");
+    assert_eq!(
+        request
+            .audio
+            .iter()
+            .filter(|sample| sample.to_bits() == 1.0_f32.to_bits())
+            .count(),
+        40 * 512
+    );
+    assert!(!request.audio.contains(&2.0));
+    let outputs = outputs.lock().unwrap();
+    let finals = outputs
+        .iter()
+        .filter(|output| output.is_final)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        finals
+            .iter()
+            .map(|output| (output.turn_id, output.text.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(1, "First phrase."), (2, "Next phrase.")]
+    );
+    assert_eq!(
+        finals[1]
+            .phrase
+            .iter()
+            .filter(|sample| sample.to_bits() == 2.0_f32.to_bits())
+            .count(),
+        40 * 512
+    );
+    assert!(!finals[1].phrase.contains(&1.0));
+    assert!(!runtime.has_pending_work());
+}
+
 // These cross-boundary regressions intentionally complement the focused unit tests. They keep
 // the production producer sequence (SegmentStarted -> SegmentExtended -> timeout check ->
 // SegmentClosed) visible through request scheduling, result application, and final output.
@@ -495,7 +770,7 @@ fn turn_runtime_enqueues_completion_asr_from_closed_segment() {
         .expect("closed segment must enqueue and dispatch one ASR request");
     assert_eq!(dispatched.request_id, AsrRequestId(1));
     assert_eq!(dispatched.kind, AsrTaskKind::CompletionCheck);
-    assert_eq!(dispatched.target.turn_id, TurnId(1));
+    assert_eq!(dispatched.target.allocated_turn_id(), None);
     assert_eq!(dispatched.target.turn_revision, TurnRevision(0));
     assert_eq!(dispatched.target.range.start_sample, GlobalSampleIndex(0));
     assert_eq!(dispatched.target.range.end_sample, GlobalSampleIndex(2));
@@ -528,52 +803,108 @@ fn turn_runtime_enqueues_interim_asr_without_finishing_turn() {
         .expect("interim silence must enqueue and dispatch one interim ASR request");
     assert_eq!(dispatched.request_id, AsrRequestId(1));
     assert_eq!(dispatched.kind, AsrTaskKind::InterimDisplay);
-    assert_eq!(dispatched.target.turn_id, TurnId(1));
+    assert_eq!(dispatched.target.allocated_turn_id(), None);
     assert_eq!(dispatched.target.first_segment_id, Some(SegmentId(1)));
     assert_eq!(dispatched.target.last_segment_id, Some(SegmentId(1)));
 }
 
 #[test]
-fn turn_runtime_nemotron_interim_dispatches_first_raw_source_delta_without_native_chunk_wait() {
-    const FRAME_SAMPLES: usize = 256;
+fn completion_wait_preserves_occurrence_order_through_final_rerecognition() {
     let mut builder = RecognitionSessionTestBuilder::new()
         .asr_model(AsrModel::ReazonSpeechK2V2)
-        .interim_asr_model(AsrModel::Nemotron3_5AsrStreaming0_6B160MsInt8)
-        .vad_interval_ms(16)
-        .turn_check_silence_ms(320)
+        .interim_asr_model(AsrModel::Nemotron3_5AsrStreaming0_6B560MsInt8)
+        .vad_interval_ms(32)
+        .turn_check_silence_ms(64)
         .segment_start_speech_ms(1)
-        .interim_display(true);
-    let asr_handle = builder.use_manual_asr();
+        .interim_display(true)
+        .rerecognize_full_on_complete(true);
+    let asr = builder.use_manual_asr();
     let (mut runtime, config) = builder.build();
-
     replay_vad_frames_for_runtime(
         &mut runtime,
         &config,
-        vec![(vec![1.0; FRAME_SAMPLES], vad(true))],
+        std::iter::repeat_n((vec![1.0; 512], vad(true)), 5)
+            .chain(std::iter::repeat_n((vec![0.0; 512], vad(false)), 2)),
     );
+    let occurred_at = runtime
+        .pending
+        .asr_segments
+        .iter()
+        .find(|segment| segment.kind() == AsrTaskKind::CompletionCheck)
+        .expect("completion waits behind accepted interim")
+        .queued_at;
+    finish_submitted_interim_before_completion(&mut runtime, &asr);
+    let completion = runtime.requests.in_flight_request.as_ref().unwrap();
+    assert_eq!(completion.kind, AsrTaskKind::CompletionCheck);
+    assert_eq!(completion.queued_at, occurred_at);
+    asr.complete_next_with_text("completed speech");
+    runtime.step();
+    let final_request = runtime.requests.in_flight_request.as_ref().unwrap();
+    assert_eq!(final_request.kind, AsrTaskKind::Rerecognition);
+    assert_eq!(final_request.queued_at, occurred_at);
+}
 
-    let submitted = asr_handle.submitted_requests();
-    assert_eq!(submitted.len(), 1);
-    let request = &submitted[0];
+#[test]
+fn busy_asr_batches_source_local_streaming_deltas_without_losing_audio() {
+    for marker in [1.0, 2.0] {
+        let mut builder = RecognitionSessionTestBuilder::new()
+            .asr_model(AsrModel::ReazonSpeechK2V2)
+            .interim_asr_model(AsrModel::Nemotron3_5AsrStreaming0_6B560MsInt8)
+            .vad_interval_ms(32)
+            .segment_start_speech_ms(1)
+            .interim_display(true);
+        let asr = builder.use_manual_asr();
+        let (mut runtime, config) = builder.build();
+        replay_vad_frames_for_runtime(
+            &mut runtime,
+            &config,
+            std::iter::repeat_n((vec![marker; 512], vad(true)), 15),
+        );
+        let first = asr.submitted_requests()[0].clone();
+        assert_eq!(first.audio, vec![marker; 1280]);
+        asr.complete_request_with_text(&first, "interim");
+        runtime.step();
+        runtime.step();
+        let remaining = asr.submitted_requests();
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[1].audio, vec![marker; 6400]);
+        assert_eq!(remaining[1].source_audio, vec![marker; 7680]);
+        assert!(runtime.pending.asr_segments.is_empty());
+    }
+}
+
+#[test]
+fn turn_runtime_nemotron_dispatches_at_80ms_and_preserves_unsubmitted_tail_in_completion() {
+    let mut builder = RecognitionSessionTestBuilder::new()
+        .asr_model(AsrModel::ReazonSpeechK2V2)
+        .interim_asr_model(AsrModel::Nemotron3_5AsrStreaming0_6B160MsInt8)
+        .vad_interval_ms(32)
+        .turn_check_silence_ms(320)
+        .segment_start_speech_ms(1)
+        .interim_display(true);
+    let asr = builder.use_manual_asr();
+    let (mut runtime, config) = builder.build();
+    let mut expected = Vec::new();
+    for frame in 1..=7_u16 {
+        let audio = vec![f32::from(frame); 512];
+        expected.extend_from_slice(&audio);
+        replay_vad_frames_for_runtime(&mut runtime, &config, [(audio, vad(true))]);
+        assert_eq!(asr.submitted_requests().len(), usize::from(frame >= 3));
+    }
+    let request = asr.submitted_requests()[0].clone();
     assert_eq!(request.kind, AsrTaskKind::InterimDisplay);
-    assert_eq!(
-        request.route,
-        RecognitionRoute::from_model(AsrModel::Nemotron3_5AsrStreaming0_6B160MsInt8)
-    );
-    assert_eq!(
-        request.close_reason,
-        Some(SegmentCloseReason::InterimChunkReached)
-    );
-    assert_eq!(
-        request.audio.len(),
-        FRAME_SAMPLES,
-        "SourceRuntime must forward the raw 16 kHz delta; Nemotron owns native chunk buffering"
-    );
-    assert_eq!(request.target.range.start_sample, GlobalSampleIndex(0));
-    assert_eq!(
-        request.target.range.end_sample,
-        GlobalSampleIndex(FRAME_SAMPLES as u64)
-    );
+    assert_eq!(request.audio, expected[..1280]);
+    assert_eq!(request.source_audio, expected[..1280]);
+    asr.complete_request_with_text(&request, "途中");
+    runtime.step();
+    runtime.flush_input();
+    for _ in 0..4 {
+        runtime.step();
+    }
+    let requests = asr.submitted_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].kind, AsrTaskKind::CompletionCheck);
+    assert_eq!(&requests[1].source_audio[..expected.len()], expected);
 }
 
 #[test]
@@ -592,11 +923,9 @@ fn turn_runtime_streaming_interim_ignores_silence_snapshot_request() {
     replay_vad_frames_for_runtime(
         &mut runtime,
         &config,
-        vec![
-            (vec![1.0; 256], vad(true)),
-            (vec![0.0; 256], vad(false)),
-            (vec![2.0; 256], vad(true)),
-        ],
+        std::iter::once((vec![1.0; 256], vad(true)))
+            .chain(std::iter::once((vec![0.0; 256], vad(false))))
+            .chain(std::iter::repeat_n((vec![2.0; 256], vad(true)), 8)),
     );
 
     let submitted = asr_handle.submitted_requests();
@@ -605,7 +934,10 @@ fn turn_runtime_streaming_interim_ignores_silence_snapshot_request() {
         submitted[0].close_reason,
         Some(SegmentCloseReason::InterimChunkReached)
     );
-    assert_eq!(submitted[0].audio, vec![1.0; 256]);
+    assert_eq!(
+        submitted[0].audio,
+        [vec![1.0; 256], vec![0.0; 256], vec![2.0; 768]].concat()
+    );
 }
 
 #[test]
@@ -625,7 +957,7 @@ fn turn_runtime_streaming_interim_silence_threshold_does_not_split_completion_re
     replay_vad_frames_for_runtime(
         &mut runtime,
         &config,
-        std::iter::once((vec![1.0; FRAME_SAMPLES], vad(true))),
+        std::iter::repeat_n((vec![1.0; FRAME_SAMPLES], vad(true)), 10),
     );
     let streaming_request = runtime
         .requests
@@ -678,7 +1010,7 @@ fn turn_runtime_streaming_interim_silence_threshold_does_not_split_completion_re
     );
     assert_eq!(
         completion.source_audio.len(),
-        FRAME_SAMPLES * 7,
+        FRAME_SAMPLES * 16,
         "completion source audio should cover the whole utterance regardless of interim_result_silence_ms"
     );
 }
@@ -700,7 +1032,7 @@ fn turn_runtime_streaming_interim_continues_across_interim_silence_without_dupli
     replay_vad_frames_for_runtime(
         &mut runtime,
         &config,
-        std::iter::once((vec![1.0; FRAME_SAMPLES], vad(true))),
+        std::iter::repeat_n((vec![1.0; FRAME_SAMPLES], vad(true)), 5),
     );
     let first_request = runtime
         .requests
@@ -713,8 +1045,10 @@ fn turn_runtime_streaming_interim_continues_across_interim_silence_without_dupli
     replay_vad_frames_for_runtime(
         &mut runtime,
         &config,
-        std::iter::once((vec![0.0; FRAME_SAMPLES], vad(false)))
-            .chain(std::iter::once((vec![2.0; FRAME_SAMPLES], vad(true)))),
+        std::iter::once((vec![0.0; FRAME_SAMPLES], vad(false))).chain(std::iter::repeat_n(
+            (vec![2.0; FRAME_SAMPLES], vad(true)),
+            9,
+        )),
     );
 
     let combined_delta_request = runtime.requests.in_flight_request.clone().expect(
@@ -743,17 +1077,25 @@ fn turn_runtime_streaming_interim_continues_across_interim_silence_without_dupli
     );
     assert_eq!(
         second_request.audio,
-        vec![0.0; FRAME_SAMPLES],
+        [vec![0.0; FRAME_SAMPLES], vec![2.0; FRAME_SAMPLES * 4]].concat(),
         "the source-side delta preserves real silence but does not synthesize pre-roll"
     );
-    assert_eq!(second_request.source_audio.len(), FRAME_SAMPLES * 2);
+    assert_eq!(
+        second_request.source_audio,
+        [
+            vec![1.0; FRAME_SAMPLES * 5],
+            vec![0.0; FRAME_SAMPLES],
+            vec![2.0; FRAME_SAMPLES * 4]
+        ]
+        .concat()
+    );
     assert!(
         second_request.source_audio[..FRAME_SAMPLES]
             .iter()
             .all(|sample| sample.to_bits() == 1.0_f32.to_bits())
     );
     assert!(
-        second_request.source_audio[FRAME_SAMPLES..FRAME_SAMPLES * 2]
+        second_request.source_audio[FRAME_SAMPLES * 5..FRAME_SAMPLES * 6]
             .iter()
             .all(|sample| sample.to_bits() == 0.0_f32.to_bits())
     );
@@ -873,7 +1215,7 @@ fn turn_runtime_nemotron_interim_updates_same_segment_without_duplicating_turn_a
     replay_vad_frames_for_runtime(
         &mut runtime,
         &config,
-        std::iter::once((vec![1.0; FRAME_SAMPLES], vad(true))),
+        std::iter::repeat_n((vec![1.0; FRAME_SAMPLES], vad(true)), 5),
     );
     let first_request = runtime
         .requests
@@ -886,7 +1228,7 @@ fn turn_runtime_nemotron_interim_updates_same_segment_without_duplicating_turn_a
     replay_vad_frames_for_runtime(
         &mut runtime,
         &config,
-        std::iter::once((vec![2.0; FRAME_SAMPLES], vad(true))),
+        std::iter::repeat_n((vec![2.0; FRAME_SAMPLES], vad(true)), 5),
     );
     runtime.step();
     let second_request = runtime
@@ -898,12 +1240,12 @@ fn turn_runtime_nemotron_interim_updates_same_segment_without_duplicating_turn_a
     assert_eq!(second_request.target.last_segment_id, Some(SegmentId(1)));
     assert_eq!(
         second_request.audio.len(),
-        FRAME_SAMPLES,
+        FRAME_SAMPLES * 5,
         "Nemotron streaming input must send only the next source delta to the ASR worker"
     );
     assert_eq!(
         second_request.source_audio.len(),
-        FRAME_SAMPLES * 2,
+        FRAME_SAMPLES * 10,
         "Turn replacement must still keep the cumulative source audio for UI output"
     );
     asr_handle.complete_request_with_text(&second_request, "あいう");
@@ -912,11 +1254,11 @@ fn turn_runtime_nemotron_interim_updates_same_segment_without_duplicating_turn_a
     let outputs = outputs.lock().expect("phrase outputs should be readable");
     assert_eq!(outputs.len(), 2);
     assert_eq!(outputs[0].text, "あ...");
-    assert_eq!(outputs[0].phrase.len(), FRAME_SAMPLES);
+    assert_eq!(outputs[0].phrase.len(), FRAME_SAMPLES * 5);
     assert_eq!(outputs[1].text, "あいう...");
     assert_eq!(
         outputs[1].phrase.len(),
-        FRAME_SAMPLES * 2,
+        FRAME_SAMPLES * 10,
         "same-segment interim updates must replace the previous source audio instead of appending duplicate audio"
     );
 }
@@ -2059,8 +2401,8 @@ fn simple_completion_check_rerecognition_flag_controls_final_output_source() {
                 "{case_name}"
             );
             assert_eq!(
-                rerecognition_request.target.turn_id,
-                TurnId(1),
+                rerecognition_request.target.allocated_turn_id(),
+                Some(TurnId(1)),
                 "{case_name}"
             );
             assert_eq!(
@@ -2606,8 +2948,8 @@ fn turn_runtime_activity_after_namo_continue_delays_timeout() {
         .expect("following active speech should close as the next segment before timeout");
     assert_eq!(next_completion.kind, AsrTaskKind::CompletionCheck);
     assert_eq!(
-        next_completion.target.turn_id,
-        TurnId(1),
+        next_completion.target.allocated_turn_id(),
+        Some(TurnId(1)),
         "the segment after Namo Continue must stay attached to the open turn"
     );
     assert_eq!(runtime.turn_store.open_turn_id, Some(1));
@@ -2676,5 +3018,366 @@ fn simple_turn_check_rerecognition_flag_controls_existing_interim_finalization()
             expected_after_second_step,
             "{case_name}"
         );
+    }
+}
+
+#[test]
+fn delayed_streaming_results_never_replace_completion_model_in_repeated_utterances() {
+    for delay in [1, 2, 4, 8, 16] {
+        let mut builder = RecognitionSessionTestBuilder::new()
+            .asr_model(AsrModel::NemoParakeetTdt0_6BV2Int8)
+            .interim_asr_model(AsrModel::NemotronSpeechStreamingEn0_6B320MsInt8)
+            .turn_detector(TurnDetector::Morph)
+            .rerecognize_full_on_complete(true)
+            .vad_interval_ms(32)
+            .segment_start_speech_ms(64)
+            .interim_display(true)
+            .turn_check_silence_ms(256);
+        let asr = builder.use_manual_asr();
+        let outputs = builder.use_recording_phrase_sink();
+        let (mut runtime, _) = builder.build();
+        let mut tick = 0;
+        for speech_frames in [40, 70, 110, 146] {
+            for frame in 0..speech_frames + 90 {
+                let speech = frame < speech_frames;
+                runtime.push_vad_frame(&[if speech { 1.0 } else { 0.0 }; 512], vad(speech));
+                if tick % delay == 0
+                    && let Some(request) = asr.submitted_requests().first()
+                {
+                    asr.complete_next_with_text(if request.kind == AsrTaskKind::InterimDisplay {
+                        "Partial English"
+                    } else {
+                        "Final English."
+                    });
+                }
+                runtime.step();
+                tick += 1;
+            }
+        }
+        let outputs = outputs.lock().unwrap();
+        let finals: Vec<_> = outputs
+            .iter()
+            .filter(|output| output.is_final)
+            .map(|output| (output.source_asr_model, output.text.as_str()))
+            .collect();
+        assert_eq!(
+            finals,
+            vec![(AsrModel::NemoParakeetTdt0_6BV2Int8, "Final English."); 4],
+            "delay={delay}"
+        );
+    }
+}
+
+#[test]
+fn empty_segment_then_slow_completion_does_not_timeout_finalize_nemotron_before_parakeet() {
+    let mut builder = RecognitionSessionTestBuilder::new()
+        .asr_model(AsrModel::NemoParakeetTdt0_6BV2Int8)
+        .interim_asr_model(AsrModel::NemotronSpeechStreamingEn0_6B320MsInt8)
+        .turn_detector(TurnDetector::Morph)
+        .rerecognize_full_on_complete(true)
+        .vad_interval_ms(32)
+        .segment_start_speech_ms(64)
+        .interim_display(true)
+        .turn_check_silence_ms(256);
+    let asr = builder.use_manual_asr();
+    let outputs = builder.use_recording_phrase_sink();
+    let (mut runtime, _) = builder.build();
+    let mut waiting = None;
+    let mut tick = 0;
+    let mut segment_and_allocated_turns = Vec::new();
+    // An empty initial segment consumes a Segment ID, but allocates no Turn.
+    // Drive real Started/Extended/Closed events, including all timeout ticks.
+    for utterance in 0..3 {
+        for frame in 0..200 {
+            let speech = frame < 40;
+            runtime.push_vad_frame(&[if speech { 1.0 } else { 0.0 }; 512], vad(speech));
+            if let Some(request) = asr.submitted_requests().first() {
+                let (_, since) = *waiting.get_or_insert((request.request_id, tick));
+                if utterance == 0
+                    || request.kind == AsrTaskKind::InterimDisplay
+                    || tick - since >= 24
+                {
+                    asr.complete_next_with_text(if utterance == 0 {
+                        ""
+                    } else if request.kind == AsrTaskKind::InterimDisplay {
+                        "Streaming English"
+                    } else {
+                        "Final English."
+                    });
+                    waiting = None;
+                } else if tick == since && request.kind == AsrTaskKind::CompletionCheck {
+                    segment_and_allocated_turns.push((
+                        request.target.first_segment_id.unwrap().0,
+                        runtime.turn_store.open_turn_id,
+                    ));
+                }
+            }
+            runtime.step();
+            tick += 1;
+        }
+    }
+    assert_eq!(
+        segment_and_allocated_turns,
+        vec![(2, Some(1)), (3, Some(2))],
+        "the producer must reproduce the segment/turn identity divergence seen in the log"
+    );
+    assert_eq!(
+        outputs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|output| output.is_final)
+            .map(|output| (output.turn_id, output.source_asr_model, output.text.clone()))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                1,
+                AsrModel::NemoParakeetTdt0_6BV2Int8,
+                "Final English.".into()
+            ),
+            (
+                2,
+                AsrModel::NemoParakeetTdt0_6BV2Int8,
+                "Final English.".into()
+            )
+        ]
+    );
+    assert!(!runtime.has_pending_work());
+}
+
+fn complete_timed_boundary_asr(asr: &ManualAsrHandle, text: &str) {
+    let audio_len = u16::try_from(asr.submitted_requests()[0].audio.len()).unwrap();
+    asr.complete_next_with_text(text);
+    asr.completed.lock().unwrap().back_mut().unwrap().status =
+        AsrResultStatus::Ok(AsrTranscript::from_parts(
+            text,
+            vec![text.to_string()],
+            Some(&[0.0]),
+            Some(&[f32::from(audio_len) / 16000.0]),
+        ));
+}
+
+fn finish_submitted_interim_before_completion(
+    runtime: &mut RecognitionDriver,
+    asr: &ManualAsrHandle,
+) {
+    // End silence drops queued deltas, but the already submitted interim returns first.
+    if runtime
+        .requests
+        .in_flight_request
+        .as_ref()
+        .is_some_and(|request| request.kind == AsrTaskKind::InterimDisplay)
+    {
+        asr.complete_next_with_text("interim tail");
+        runtime.step();
+        runtime.step();
+    }
+}
+
+#[test]
+fn next_utterance_during_final_asr_and_after_confirmation_keeps_its_audio_in_a_separate_turn() {
+    for (after_confirmation, cancelled_interim) in [(false, false), (true, false), (false, true)] {
+        let mut builder = RecognitionSessionTestBuilder::new()
+            .turn_detector(TurnDetector::Morph)
+            .asr_model(AsrModel::ReazonSpeechK2V2)
+            .interim_asr_model(AsrModel::Nemotron3_5AsrStreaming0_6B560MsInt8)
+            .vad_interval_ms(32)
+            .turn_check_silence_ms(64)
+            .segment_start_speech_ms(1)
+            .interim_display(true)
+            .rerecognize_full_on_complete(true);
+        let asr = builder.use_manual_asr();
+        let outputs = builder.use_recording_phrase_sink();
+        let (mut runtime, config) = builder.build();
+        // Real segmenter/driver frame input produces Started/Extended/Closed and ticks.
+        replay_vad_frames_for_runtime(&mut runtime, &config, vec![(vec![1.0; 512], vad(true)); 5]);
+        asr.complete_next_with_text("one interim");
+        if cancelled_interim {
+            asr.completed.lock().unwrap().back_mut().unwrap().status = AsrResultStatus::Cancelled;
+        }
+        runtime.step();
+        replay_vad_frames_for_runtime(&mut runtime, &config, vec![(vec![0.0; 512], vad(false)); 2]);
+        finish_submitted_interim_before_completion(&mut runtime, &asr);
+        assert_eq!(
+            runtime.requests.in_flight_request.as_ref().unwrap().kind,
+            AsrTaskKind::CompletionCheck
+        );
+        asr.complete_next_with_text("one");
+        runtime.step();
+        assert_eq!(
+            runtime.requests.in_flight_request.as_ref().unwrap().kind,
+            AsrTaskKind::Rerecognition
+        );
+        let next_audio = vec![(vec![2.0; 512], vad(true)); 5];
+        if !after_confirmation {
+            replay_vad_frames_for_runtime(&mut runtime, &config, next_audio.clone());
+        }
+        complete_timed_boundary_asr(&asr, "一つ目です。");
+        runtime.step();
+        if after_confirmation {
+            replay_vad_frames_for_runtime(&mut runtime, &config, next_audio);
+        }
+        runtime.step();
+        assert_eq!(
+            runtime.requests.in_flight_request.as_ref().unwrap().kind,
+            AsrTaskKind::InterimDisplay
+        );
+        assert_eq!(
+            outputs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| event.is_final)
+                .map(|event| (event.turn_id, event.text.clone()))
+                .collect::<Vec<_>>(),
+            vec![(1, "一つ目です。".to_string())],
+            "the previous Turn must confirm before the next interim ASR returns"
+        );
+        asr.complete_next_with_text("two interim");
+        runtime.step();
+        replay_vad_frames_for_runtime(&mut runtime, &config, vec![(vec![0.0; 512], vad(false)); 2]);
+        finish_submitted_interim_before_completion(&mut runtime, &asr);
+        assert_eq!(
+            runtime.requests.in_flight_request.as_ref().unwrap().kind,
+            AsrTaskKind::CompletionCheck
+        );
+        asr.complete_next_with_text("two");
+        runtime.step();
+        let final_request = runtime.requests.in_flight_request.as_ref().unwrap();
+        assert_eq!(final_request.kind, AsrTaskKind::Rerecognition);
+        assert_eq!(
+            final_request
+                .audio
+                .iter()
+                .filter(|sample| sample.to_bits() == 2.0_f32.to_bits())
+                .count(),
+            2560,
+            "all second-utterance samples must reach final ASR"
+        );
+        assert!(
+            !final_request.audio.contains(&1.0),
+            "the next Turn must not replay the previous utterance"
+        );
+        complete_timed_boundary_asr(&asr, "次の発話です。");
+        runtime.step();
+        runtime.step();
+        let events = outputs.lock().unwrap();
+        let finals = events
+            .iter()
+            .filter(|event| event.is_final)
+            .map(|event| (event.turn_id, event.text.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            finals,
+            vec![
+                (1, "一つ目です。".to_string()),
+                (2, "次の発話です。".to_string())
+            ],
+            "after_confirmation={after_confirmation}, cancelled_interim={cancelled_interim}"
+        );
+    }
+}
+
+#[test]
+fn namo_complete_after_continue_confirms_before_unassigned_next_utterance_chunks() {
+    for continue_first in [false, true] {
+        let mut builder = RecognitionSessionTestBuilder::new()
+            .turn_detector(TurnDetector::Namo)
+            .asr_model(AsrModel::NemoParakeetTdt0_6BV2Int8)
+            .vad_interval_ms(32)
+            .turn_check_silence_ms(128)
+            .interim_result_silence_ms(32)
+            .segment_start_speech_ms(1)
+            .interim_display(true);
+        let asr = builder.use_manual_asr();
+        let outputs = builder.use_recording_phrase_sink();
+        let mut decisions = vec![TurnDecision {
+            is_end_of_turn: true,
+            confidence: 1.0,
+        }];
+        if continue_first {
+            decisions.insert(
+                0,
+                TurnDecision {
+                    is_end_of_turn: false,
+                    confidence: 1.0,
+                },
+            );
+        }
+        builder.use_scripted_decisions(decisions);
+        let (mut runtime, _) = builder.build();
+        for phrase in 0..=usize::from(continue_first) {
+            // Actual VAD frames produce Started/Extended, short-silence splits,
+            // EndSilence and timeout ticks. Only ASR/TD model responses are scripted.
+            for frame in 0..8 {
+                runtime.push_vad_frame(&[if frame < 4 { 1.0 } else { 0.0 }; 512], vad(frame < 4));
+                if let Some(request) = asr.submitted_requests().first() {
+                    assert_ne!(request.kind, AsrTaskKind::Rerecognition);
+                    asr.complete_next_with_text("earlier speech");
+                }
+                runtime.step();
+            }
+            for _ in 0..20 {
+                if let Some(request) = asr.submitted_requests().first() {
+                    if request.kind == AsrTaskKind::Rerecognition {
+                        break;
+                    }
+                    asr.complete_next_with_text("earlier speech");
+                }
+                runtime.step();
+            }
+            assert_eq!(
+                runtime.requests.in_flight_request.as_ref().unwrap().kind,
+                AsrTaskKind::Rerecognition
+            );
+            if continue_first && phrase == 0 {
+                asr.complete_next_with_text("unfinished speech");
+                runtime.step();
+                assert_eq!(runtime.turn_store.open_turn_id, Some(1));
+                assert!(runtime.turn_store.open_turn_accepts_root_segment);
+            }
+        }
+        // A next utterance starts and splits while the previous final ASR is busy.
+        for frame in 0..13 {
+            runtime.push_vad_frame(
+                &[if frame == 4 || frame == 9 { 0.0 } else { 2.0 }; 512],
+                vad(frame != 4 && frame != 9),
+            );
+            runtime.step();
+        }
+        assert!(
+            runtime
+                .pending
+                .asr_segments
+                .iter()
+                .any(|segment| segment.previous_segment_id.is_some()),
+            "test must cover a next-utterance continuation"
+        );
+        asr.complete_next_with_text("finished earlier speech");
+        runtime.step();
+        assert_eq!(
+            outputs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| event.is_final)
+                .map(|event| (event.turn_id, event.text.clone()))
+                .collect::<Vec<_>>(),
+            vec![(1, "finished earlier speech".to_string())],
+            "continue_first={continue_first}: independent next-utterance chunks must not delay the completed Turn"
+        );
+        runtime.step();
+        let next = runtime
+            .requests
+            .in_flight_request
+            .as_ref()
+            .expect("next audio must remain queued");
+        assert_eq!(
+            next.target.allocated_turn_id(),
+            None,
+            "a completed Continue turn must no longer accept new roots"
+        );
+        assert!(next.source_audio.contains(&2.0));
+        assert!(!next.source_audio.contains(&1.0));
     }
 }

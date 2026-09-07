@@ -57,6 +57,12 @@ serverは別のpath resolverを使って同じengineを組み立てられる。
 
 ## Test ownership
 
+STTプロファイルは翻訳・TTS設定を共有する。旧`delivery_profiles`に保存された
+`translation_mapping_ids` / `speech_mapping_ids`で共通ルールを制限しない。
+共通ルールは出力時の設定から取得し、保存時には旧参照も更新する。
+NEO・開発者HTTPのプロファイル別送信可否と、起動時に確定した送信先は維持する。
+明示的capture source（`recognition_sources`）の個別出力契約は引き続き有効。
+
 SegmentBuilder、planner/reducer、route、Turn state/finalizationなど、hostに
 依存しない挙動のunit/regression testは`parapper-stt-engine`に置く。
 `src-tauri`にはconfig/path変換、native model worker、audio/input lifecycle、

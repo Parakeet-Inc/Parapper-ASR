@@ -56,7 +56,6 @@ describe("ASR hotword editor validation", () => {
         duplicateSurface: true,
         duplicateReading: true,
         pathCollision: false,
-        terminalPrefix: false,
         invalidScore: false,
       },
       {
@@ -65,7 +64,6 @@ describe("ASR hotword editor validation", () => {
         duplicateSurface: true,
         duplicateReading: true,
         pathCollision: false,
-        terminalPrefix: false,
         invalidScore: false,
       },
     ]);
@@ -106,29 +104,17 @@ describe("ASR hotword editor validation", () => {
     ).toBe(true);
   });
 
-  it("rejects terminal prefixes because non-strict decoding cannot reach the longer path", () => {
-    const entries = [
-      hotword("東京", []),
-      hotword("東京都", []),
-      hotword("Parapper", ["とうきょう", "とうきょうと"]),
-    ];
-    const result = validateHotwords(entries);
-
-    expect(result.map(({ terminalPrefix }) => terminalPrefix)).toEqual([
-      true,
-      true,
-      true,
-    ]);
-    expect(
-      hasInvalidHotwords([hotword("東京", []), hotword("東京都", [])]),
-    ).toBe(true);
-    expect(
-      validateHotwords(entries, { checkTerminalPrefixes: false }).map(
-        ({ terminalPrefix }) => terminalPrefix,
-      ),
-    ).toEqual([false, false, false]);
-    expect(hasInvalidHotwords(entries, { checkTerminalPrefixes: false })).toBe(
-      false,
-    );
+  it("saves full names, short names and prefix readings as independent entries", () => {
+    for (const entries of [
+      [
+        hotword("小春音アミ", ["こはるねあみ"]),
+        hotword("小春音", ["こはるね"]),
+        hotword("アミ", ["あみ"]),
+      ],
+      [hotword("東京", ["とうきょう", "とうきょうと"])],
+    ]) {
+      expect(hasInvalidHotwords(entries)).toBe(false);
+      expect(sanitizeHotwords(entries)).toEqual(entries);
+    }
   });
 });

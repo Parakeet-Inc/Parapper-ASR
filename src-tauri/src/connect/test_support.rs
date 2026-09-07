@@ -38,11 +38,13 @@ impl MockHttpServer {
         let handle = thread::spawn(move || {
             let mut workers = Vec::new();
             for index in 0..request_count {
-                let (stream, _) = listener.accept().unwrap();
-                let request_sender = request_sender.clone();
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                request_sender.send(request.clone()).unwrap();
                 let handler = handler.clone();
                 workers.push(thread::spawn(move || {
-                    handle_request(stream, index, &request_sender, &handler);
+                    let response = handler(&request, index);
+                    stream.write_all(response.as_bytes()).unwrap();
                 }));
             }
             for worker in workers {
@@ -74,11 +76,13 @@ impl MockHttpServer {
                     break;
                 }
                 match listener.accept() {
-                    Ok((stream, _)) => {
-                        let request_sender = request_sender.clone();
+                    Ok((mut stream, _)) => {
+                        let request = read_request(&mut stream);
+                        request_sender.send(request.clone()).unwrap();
                         let handler = handler.clone();
                         workers.push(thread::spawn(move || {
-                            handle_request(stream, index, &request_sender, &handler);
+                            let response = handler(&request, index);
+                            stream.write_all(response.as_bytes()).unwrap();
                         }));
                         index += 1;
                         deadline = Some(Instant::now() + idle_timeout);
@@ -129,11 +133,18 @@ impl TimedMockHttpServer {
         let handle = thread::spawn(move || {
             let mut workers = Vec::new();
             for index in 0..request_count {
-                let (stream, _) = listener.accept().unwrap();
-                let request_sender = request_sender.clone();
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                request_sender
+                    .send(TimedHttpRequest {
+                        received_at: Instant::now(),
+                        raw: request.clone(),
+                    })
+                    .unwrap();
                 let handler = handler.clone();
                 workers.push(thread::spawn(move || {
-                    handle_timed_request(stream, index, &request_sender, &handler);
+                    let response = handler(&request, index);
+                    stream.write_all(response.as_bytes()).unwrap();
                 }));
             }
             for worker in workers {
@@ -165,11 +176,18 @@ impl TimedMockHttpServer {
                     break;
                 }
                 match listener.accept() {
-                    Ok((stream, _)) => {
-                        let request_sender = request_sender.clone();
+                    Ok((mut stream, _)) => {
+                        let request = read_request(&mut stream);
+                        request_sender
+                            .send(TimedHttpRequest {
+                                received_at: Instant::now(),
+                                raw: request.clone(),
+                            })
+                            .unwrap();
                         let handler = handler.clone();
                         workers.push(thread::spawn(move || {
-                            handle_timed_request(stream, index, &request_sender, &handler);
+                            let response = handler(&request, index);
+                            stream.write_all(response.as_bytes()).unwrap();
                         }));
                         index += 1;
                         deadline = Some(Instant::now() + idle_timeout);
@@ -208,39 +226,41 @@ impl TimedMockHttpServer {
     }
 }
 
-fn handle_request(
-    mut stream: TcpStream,
-    index: usize,
-    request_sender: &mpsc::Sender<String>,
-    handler: &Arc<RequestHandler>,
-) {
+// Requests are recorded in TCP accept order, independently of handler scheduling.
+// Every test client here sends a known-length body; chunked encoding is rejected.
+fn read_request(stream: &mut TcpStream) -> String {
     stream.set_nonblocking(false).unwrap();
-    let mut buffer = [0_u8; 4096];
-    let len = stream.read(&mut buffer).unwrap();
-    let request = String::from_utf8_lossy(&buffer[..len]).to_string();
-    request_sender.send(request.clone()).unwrap();
-    let response = handler(&request, index);
-    stream.write_all(response.as_bytes()).unwrap();
-}
-
-fn handle_timed_request(
-    mut stream: TcpStream,
-    index: usize,
-    request_sender: &mpsc::Sender<TimedHttpRequest>,
-    handler: &Arc<RequestHandler>,
-) {
-    stream.set_nonblocking(false).unwrap();
-    let mut buffer = [0_u8; 4096];
-    let len = stream.read(&mut buffer).unwrap();
-    let request = String::from_utf8_lossy(&buffer[..len]).to_string();
-    request_sender
-        .send(TimedHttpRequest {
-            received_at: Instant::now(),
-            raw: request.clone(),
-        })
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let response = handler(&request, index);
-    stream.write_all(response.as_bytes()).unwrap();
+    let mut bytes = Vec::new();
+    let mut buffer = [0_u8; 4096];
+    loop {
+        if let Some(header_end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+            let headers = std::str::from_utf8(&bytes[..header_end]).unwrap();
+            let mut content_length = 0;
+            for line in headers.lines().skip(1) {
+                if let Some((name, value)) = line.split_once(':') {
+                    assert!(
+                        !name.eq_ignore_ascii_case("transfer-encoding"),
+                        "mock does not support transfer encoding"
+                    );
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+            }
+            let request_end = header_end + 4 + content_length;
+            if bytes.len() >= request_end {
+                return String::from_utf8(bytes[..request_end].to_vec()).unwrap();
+            }
+        }
+        let len = stream
+            .read(&mut buffer)
+            .expect("complete HTTP request within timeout");
+        assert_ne!(len, 0, "connection closed before complete HTTP request");
+        bytes.extend_from_slice(&buffer[..len]);
+    }
 }
 
 pub(crate) fn json_response(body: &str) -> String {
@@ -267,4 +287,36 @@ pub(crate) fn request_id_from_plugin_request(request: &str) -> &str {
         .map(|index| id_start + index)
         .expect("plugin request id should be terminated");
     &request[id_start..id_end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fragmented_requests_are_complete_and_recorded_in_connection_order() {
+        let server = MockHttpServer::start_until_idle(Duration::from_millis(100), |_, _| {
+            json_response("{}")
+        });
+        let mut first = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+        let body = "あ".repeat(2000);
+        let headers = format!(
+            "POST /api/input HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        first.write_all(headers.as_bytes()).unwrap();
+        // A complete header is not a complete HTTP request. Do not publish it yet.
+        assert_eq!(server.try_recv_request(Duration::from_millis(50)), None);
+        let mut second = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+        let next = "POST /api/input HTTP/1.1\r\nContent-Length: 4\r\n\r\nnext";
+        second.write_all(next.as_bytes()).unwrap();
+        assert_eq!(server.try_recv_request(Duration::from_millis(50)), None);
+        for chunk in body.as_bytes().chunks(137) {
+            first.write_all(chunk).unwrap();
+        }
+        assert_eq!(server.recv_request(), format!("{headers}{body}"));
+        assert_eq!(server.recv_request(), next);
+        assert_eq!(server.try_recv_request(Duration::from_millis(200)), None);
+        server.join();
+    }
 }

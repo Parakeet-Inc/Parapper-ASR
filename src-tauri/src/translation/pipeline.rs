@@ -113,6 +113,9 @@ impl TranslationManager {
 }
 
 fn run_translation_request(handle: &AppHandle, request: &TranslationRequest) {
+    if crate::delivery::cancellation::is_cancelled(Some(handle), &request.source_meta) {
+        return;
+    }
     log::info!(
         "Translation request start source_id={} final={} targets={}",
         request.source_recognition_id,
@@ -121,6 +124,9 @@ fn run_translation_request(handle: &AppHandle, request: &TranslationRequest) {
     );
     let started_at = Instant::now();
     let result = translate_request(Some(handle), request);
+    if crate::delivery::cancellation::is_cancelled(Some(handle), &request.source_meta) {
+        return;
+    }
     let elapsed_millis = started_at.elapsed().as_millis();
     match result {
         Ok(translations) => {
@@ -234,6 +240,9 @@ fn translate_request(
         .targets
         .iter()
         .try_fold(Vec::new(), |mut translations, target| {
+            if crate::delivery::cancellation::is_cancelled(handle, &request.source_meta) {
+                return Ok(translations);
+            }
             let task = TranslationTask {
                 id: request.source_recognition_id.clone(),
                 context: ProcessingContext::from_source(
@@ -375,9 +384,101 @@ mod tests {
         },
     };
 
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn cancellation_drops_queued_translation_and_in_flight_result_but_delivers_next_turn() {
+        use crate::connect::test_support::{MockHttpServer, json_response};
+        use std::{sync::mpsc, time::Duration};
+        use tauri::Listener;
+        let (release, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let server = MockHttpServer::start_until_idle(Duration::from_secs(2), move |raw, index| {
+            assert!(raw.starts_with("POST / HTTP/1.1\r\n"));
+            if index == 0 {
+                wait.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }
+            json_response(r#"{"operation":"translate","status":"success","text":"translated"}"#)
+        });
+        let app = tauri::Builder::default()
+            .any_thread()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let handle = app.handle().clone();
+        let (events_sender, events) = mpsc::channel::<TranslationTextEvent>();
+        handle.listen("parapper://translated-text", move |event| {
+            events_sender
+                .send(serde_json::from_str(event.payload()).unwrap())
+                .unwrap();
+        });
+        let mut first = translation_request();
+        first.config.translation.ync_plugin_port = server.port();
+        first.targets[0].provider_id = TranslationProviderId::Ync;
+        let mut queue = TranslationQueueState::new();
+        for (id, turn_id) in [("queued-cancelled", 1), ("next-turn", 2)] {
+            let mut queued = translation_request();
+            queued.config.translation.ync_plugin_port = server.port();
+            queued.targets[0].provider_id = TranslationProviderId::Ync;
+            queued.source_recognition_id = id.into();
+            queued.source_meta.turn_id = turn_id;
+            push_translation_request(&mut queue, handle.clone(), queued);
+        }
+        // Worker boundary: use its real queue and HTTP provider. The first
+        // request is already sent; cancellation arrives before its response.
+        let cancelled_source = first.source_meta.clone();
+        let running_handle = handle.clone();
+        let running = thread::spawn(move || run_translation_request(&running_handle, &first));
+        let first_request = server.recv_request();
+        crate::delivery::cancellation::cancel(&handle, &cancelled_source);
+        release.send(()).unwrap();
+        running.join().unwrap();
+        while let Some(item) = queue.pop_next() {
+            run_translation_request(&item.handle, &item.request);
+        }
+        let mut received = vec![first_request];
+        while let Some(raw) = server.try_recv_request(Duration::from_secs(3)) {
+            received.push(raw);
+        }
+        assert_eq!(
+            received
+                .iter()
+                .map(|raw| serde_json::from_str::<serde_json::Value>(
+                    raw.split_once("\r\n\r\n").unwrap().1
+                )
+                .unwrap())
+                .collect::<Vec<_>>(),
+            vec![
+                serde_json::json!({"operation":"translate","params":[{"id":"recognition-interim","lang":"en","text":"こんにちは"}]}),
+                serde_json::json!({"operation":"translate","params":[{"id":"next-turn","lang":"en","text":"こんにちは"}]})
+            ]
+        );
+        let delivered: Vec<_> = events.try_iter().collect();
+        assert_eq!(
+            delivered
+                .iter()
+                .map(|event| (
+                    event.source.turn_id,
+                    event.source_recognition_id.as_str(),
+                    event.translated_text.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            vec![(2, "next-turn", "translated")]
+        );
+        server.join();
+    }
+
     #[test]
     fn local_translation_interim_request_does_not_require_engine_or_app_handle() {
-        let request = TranslationRequest {
+        let request = translation_request();
+        let translations = translate_request(None, &request)
+            .expect("interim local translation should be skipped before engine loading");
+        assert_eq!(translations, Vec::<(String, String)>::new());
+    }
+
+    fn translation_request() -> TranslationRequest {
+        TranslationRequest {
             config: ParapperConfig::default(),
             delivery_route: ParapperConfig::default().legacy_delivery_route(),
             source_recognition_id: "recognition-interim".to_string(),
@@ -401,11 +502,6 @@ mod tests {
             }],
             is_final: false,
             update_mode: RecognizedTextUpdateMode::Replace,
-        };
-
-        let translations = translate_request(None, &request)
-            .expect("interim local translation should be skipped before engine loading");
-
-        assert_eq!(translations, Vec::<(String, String)>::new());
+        }
     }
 }

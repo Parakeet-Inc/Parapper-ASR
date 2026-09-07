@@ -186,7 +186,7 @@ export const en = {
     asrNormalizeInput: {
       label: "Normalize volume before ASR input",
       description:
-        "When enabled, audio passed to ASR and language detection is peak-normalized. VAD decisions are not affected.",
+        "Peak-normalizes each complete audio unit passed to regular ASR and language detection. Does not apply to Nemotron streaming interim recognition or affect VAD decisions.",
     },
     namoTurnConfidence: {
       label: "Namo confidence threshold",
@@ -264,8 +264,6 @@ export const en = {
       duplicateSurface: "More than one hotword uses this surface form.",
       pathCollision:
         "This surface or reading has the same token path as another hotword.",
-      terminalPrefix:
-        "This is a prefix of another surface or reading. Change either the shorter or longer entry.",
       readings: "Readings (optional)",
       readingsDescription:
         "Enter multiple readings on separate lines. You may leave this blank.",

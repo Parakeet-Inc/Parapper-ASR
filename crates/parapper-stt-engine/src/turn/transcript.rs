@@ -1,6 +1,5 @@
 use crate::{
     RecognitionSession, SegmentCloseReason,
-    transcription::task::AsrTurnTarget,
     transcription::task::{AsrRequest, AsrTaskKind, AudioRange, GlobalSampleIndex},
     turn::Turn,
     turn_event_id,
@@ -14,21 +13,19 @@ impl RecognitionSession {
         transcript: AsrTranscript,
         elapsed_millis: u128,
     ) -> u64 {
-        let turn_id = match request.target.turn_target {
-            AsrTurnTarget::New => {
+        let turn_id = match self.turn_store.resolve_target(&request.target) {
+            None => {
                 let correlation = (
                     request.target.source_session.clone(),
                     request.target.first_segment_id,
                 );
-                if let Some(turn_id) = self.turn_store.pending_new_turns.get(&correlation) {
-                    *turn_id
-                } else {
+                {
                     // A request may have been built while a prior turn is still
                     // present/finalizing. Skip those source-local ids without
                     // treating the skipped values as request-time reservations.
                     let mut turn_id = self.counters.next_turn_id;
                     while self.turn_store.turns.contains_key(&turn_id)
-                        || self.turn_store.finalized_turns.contains(&turn_id)
+                        || self.turn_store.closed_turns.contains(&turn_id)
                     {
                         turn_id = turn_id.saturating_add(1);
                     }
@@ -39,7 +36,7 @@ impl RecognitionSession {
                     turn_id
                 }
             }
-            AsrTurnTarget::Existing(turn_id) => {
+            Some(turn_id) => {
                 self.counters.next_turn_id =
                     self.counters.next_turn_id.max(turn_id.0.saturating_add(1));
                 turn_id.0
@@ -241,6 +238,10 @@ impl RecognitionSession {
             .or_insert(range);
     }
 
+    /// Applies a final-pass transcript to its allocated Turn.
+    ///
+    /// # Panics
+    /// Panics if the final-pass request has no allocated Turn.
     pub fn apply_rerecognition_transcript(
         &mut self,
         request: &AsrRequest,
@@ -248,7 +249,11 @@ impl RecognitionSession {
         elapsed_millis: u128,
         refresh_boundary_candidates: bool,
     ) {
-        let turn_id = request.target.turn_id.0;
+        let turn_id = self
+            .turn_store
+            .resolve_target(&request.target)
+            .expect("rerecognition owns a Turn")
+            .0;
         let candidates = refresh_boundary_candidates.then(|| {
             self.io
                 .boundary_detector

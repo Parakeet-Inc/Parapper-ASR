@@ -101,14 +101,18 @@ enum AsrWorkerCommand {
 struct PendingAsrRequest {
     request: Box<AsrRequest>,
     destination: Option<Sender<AsrResult>>,
+    cancelled: bool,
+    enqueue_sequence: u64,
+    started_at: Option<Instant>,
+    processing_time: Duration,
 }
 
-/// Fair dispatch for the shared runtime. Each model keeps source-local FIFO
-/// queues; models are drained in insertion order and each model rotates ready
-/// sources. Thus A1,A2,B1,B2 is dispatched A1,B1,A2,B2 without allowing one
-/// source or model to monopolize the runtime.
+/// Prioritize cancellation acknowledgements, then completion work in occurrence
+/// order across all sources/models. Interim work rotates models and sources.
+/// Completion requests remain separate; the source planner owns audio coalescing.
 #[derive(Default)]
 struct PendingAsrRequests {
+    next_sequence: u64,
     queues: HashMap<(parapper_stt_engine::AsrModel, SourceSessionKey), VecDeque<PendingAsrRequest>>,
     ready_models: VecDeque<parapper_stt_engine::AsrModel>,
     ready_sources: HashMap<parapper_stt_engine::AsrModel, VecDeque<SourceSessionKey>>,
@@ -116,15 +120,33 @@ struct PendingAsrRequests {
 
 impl PendingAsrRequests {
     fn push(&mut self, request: Box<AsrRequest>, destination: Option<Sender<AsrResult>>) {
-        let model = request.route.model;
-        let source = request.target.source_session.clone();
+        let pending = PendingAsrRequest {
+            request,
+            destination,
+            cancelled: false,
+            enqueue_sequence: self.next_sequence,
+            started_at: None,
+            processing_time: Duration::ZERO,
+        };
+        self.next_sequence = self
+            .next_sequence
+            .checked_add(1)
+            .expect("ASR queue sequence exhausted");
+        self.enqueue(pending, false);
+    }
+
+    fn enqueue(&mut self, pending: PendingAsrRequest, resuming: bool) {
+        let model = pending.request.route.model;
+        let source = pending.request.target.source_session.clone();
         let key = (model, source.clone());
         let queue = self.queues.entry(key).or_default();
         let was_empty = queue.is_empty();
-        queue.push_back(PendingAsrRequest {
-            request,
-            destination,
-        });
+        // A yielded request keeps ownership of its stream until it finishes.
+        if resuming {
+            queue.push_front(pending);
+        } else {
+            queue.push_back(pending);
+        }
         if was_empty {
             let sources = self.ready_sources.entry(model).or_default();
             if sources.is_empty() {
@@ -135,6 +157,39 @@ impl PendingAsrRequests {
     }
 
     fn pop(&mut self) -> Option<PendingAsrRequest> {
+        let priority = self
+            .queues
+            .iter()
+            .flat_map(|(key, queue)| {
+                queue
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(index, pending)| {
+                        let completion = pending.request.kind !=
+                    parapper_stt_engine::transcription::task::AsrTaskKind::InterimDisplay;
+                        let order = (
+                            !pending.cancelled,
+                            pending.request.queued_at,
+                            pending.enqueue_sequence,
+                        );
+                        (pending.cancelled || completion).then_some((key.clone(), index, order))
+                    })
+            })
+            .min_by_key(|(_, _, order)| *order);
+        if let Some((key, index, _)) = priority {
+            let request = self.queues.get_mut(&key)?.remove(index)?;
+            if self.queues.get(&key).is_some_and(VecDeque::is_empty) {
+                self.queues.remove(&key);
+                if let Some(sources) = self.ready_sources.get_mut(&key.0) {
+                    sources.retain(|source| source != &key.1);
+                    if sources.is_empty() {
+                        self.ready_sources.remove(&key.0);
+                        self.ready_models.retain(|model| model != &key.0);
+                    }
+                }
+            }
+            return Some(request);
+        }
         let model = self.ready_models.pop_front()?;
         let source = self.ready_sources.get_mut(&model)?.pop_front()?;
         let key = (model, source.clone());
@@ -157,34 +212,21 @@ impl PendingAsrRequests {
         Some(request)
     }
 
-    fn remove_source(&mut self, source: &SourceSessionKey) {
-        let models = self
-            .queues
-            .keys()
-            .filter(|(_, queued_source)| queued_source == source)
-            .map(|(model, _)| *model)
-            .collect::<Vec<_>>();
-        for model in models {
-            self.queues.remove(&(model, source.clone()));
-            if let Some(sources) = self.ready_sources.get_mut(&model) {
-                sources.retain(|queued_source| queued_source != source);
+    fn cancel_interim(&mut self, source: Option<&SourceSessionKey>) {
+        // Keep the accepted request envelope and destination until its cancellation
+        // is delivered. Dropping it would strand the driver's in-flight request.
+        for ((_, queued_source), queue) in &mut self.queues {
+            if source.is_some_and(|source| source != queued_source) {
+                continue;
             }
-            if self
-                .ready_sources
-                .get(&model)
-                .is_none_or(VecDeque::is_empty)
-            {
-                self.ready_sources.remove(&model);
-                self.ready_models
-                    .retain(|ready_model| *ready_model != model);
+            for pending in queue {
+                if pending.request.kind
+                    == parapper_stt_engine::transcription::task::AsrTaskKind::InterimDisplay
+                {
+                    pending.cancelled = true;
+                }
             }
         }
-    }
-
-    fn clear(&mut self) {
-        self.queues.clear();
-        self.ready_models.clear();
-        self.ready_sources.clear();
     }
 }
 
@@ -470,9 +512,9 @@ fn run_engine_asr_request_worker_with_pool_startup(
     startup_sender: Option<AsrWorkerStartupSender>,
     pool_startup_sender: Option<Sender<AsrWorkerStartupResult>>,
 ) {
-    let mut current_config = initial_config.clone();
+    let current_config = initial_config.clone();
     let (models, startup_errors) = load_asr_models(handle, &current_config);
-    let mut asr = AsrExecutionRuntime::new(models);
+    let asr = AsrExecutionRuntime::new(models);
     for reason in &startup_errors {
         log::warn!("{reason}");
         emit_missing_model_event(handle, MissingModelKind::Asr, reason.clone());
@@ -489,6 +531,24 @@ fn run_engine_asr_request_worker_with_pool_startup(
         let _ = sender.send(startup_result);
     }
 
+    run_loaded_asr_worker(
+        handle,
+        current_config,
+        request_receiver,
+        result_sender,
+        stop_requested,
+        asr,
+    );
+}
+
+fn run_loaded_asr_worker(
+    handle: &AppHandle,
+    mut current_config: ParapperConfig,
+    request_receiver: &Receiver<AsrWorkerCommand>,
+    result_sender: &Sender<AsrResult>,
+    stop_requested: &Arc<AtomicBool>,
+    mut asr: AsrExecutionRuntime,
+) {
     let mut pending = PendingAsrRequests::default();
     while !stop_requested.load(Ordering::Acquire) {
         // Drain all currently available commands before selecting one request.
@@ -509,15 +569,52 @@ fn run_engine_asr_request_worker_with_pool_startup(
         while let Ok(command) = request_receiver.try_recv() {
             apply_asr_worker_command(command, &mut pending, &mut current_config, &mut asr);
         }
-        let Some(PendingAsrRequest {
-            request,
-            destination,
-        }) = pending.pop()
-        else {
+        let Some(mut job) = pending.pop() else {
             continue;
         };
-        let result = run_engine_asr_request(handle, &current_config, &mut asr, request.as_ref());
-        match destination {
+        let request = &job.request;
+        let result = if job.cancelled {
+            log::debug!(
+                "Cancelled queued interim ASR request={:?} source={:?} segment={:?}",
+                request.request_id,
+                request.target.source_session,
+                request.target.last_segment_id
+            );
+            AsrResult {
+                request_id: request.request_id,
+                kind: request.kind,
+                target: request.target.clone(),
+                route: request.route,
+                status: AsrResultStatus::Cancelled,
+                completed_at_frame: request.created_at_frame,
+                elapsed_millis: 0,
+            }
+        } else {
+            let started_at = *job.started_at.get_or_insert_with(Instant::now);
+            let Some(result) = run_engine_asr_request_step(
+                handle,
+                &current_config,
+                &mut asr,
+                request.as_ref(),
+                &mut job.processing_time,
+            ) else {
+                pending.enqueue(job, true);
+                continue;
+            };
+            log::debug!(
+                "ASR timing request={:?} source={:?} kind={:?} processing_ms={} worker_wait_ms={}",
+                request.request_id,
+                request.target.source_session,
+                request.kind,
+                job.processing_time.as_millis(),
+                started_at
+                    .elapsed()
+                    .saturating_sub(job.processing_time)
+                    .as_millis(),
+            );
+            result
+        };
+        match job.destination {
             Some(destination) => {
                 if destination.send(result).is_err() {
                     log::debug!("ASR lane receiver closed before result delivery");
@@ -545,48 +642,107 @@ fn apply_asr_worker_command(
             current_config.asr.normalize_input_audio = enabled;
         }
         AsrWorkerCommand::ResetStreamingSessions => {
-            pending.clear();
+            pending.cancel_interim(None);
             asr.reset_streaming_sessions();
         }
         AsrWorkerCommand::ResetStreamingSessionsForSource(source) => {
-            pending.remove_source(&source);
+            pending.cancel_interim(Some(&source));
             asr.reset_streaming_sessions_for_source(&source);
         }
     }
 }
 
+#[cfg(test)]
 pub(crate) fn run_engine_asr_request(
     handle: &AppHandle,
     config: &ParapperConfig,
     asr: &mut AsrExecutionRuntime,
     request: &AsrRequest,
 ) -> AsrResult {
+    let mut processing_time = Duration::ZERO;
+    loop {
+        if let Some(result) =
+            run_engine_asr_request_step(handle, config, asr, request, &mut processing_time)
+        {
+            return result;
+        }
+    }
+}
+
+fn run_engine_asr_request_step(
+    handle: &AppHandle,
+    config: &ParapperConfig,
+    asr: &mut AsrExecutionRuntime,
+    request: &AsrRequest,
+    processing_time: &mut Duration,
+) -> Option<AsrResult> {
     let request_id = request.request_id;
     let kind = request.kind;
     let target = request.target.clone();
     let route = request.route;
+    let source_session = &target.source_session;
+    let segment_id = target.last_segment_id;
     let completed_at_frame = request.created_at_frame;
-    let started_at = Instant::now();
-    let status = match asr.execute(
+    if kind != parapper_stt_engine::transcription::task::AsrTaskKind::InterimDisplay {
+        let peak = request
+            .audio
+            .iter()
+            .copied()
+            .filter(|sample| sample.is_finite())
+            .map(f32::abs)
+            .fold(0.0_f32, f32::max);
+        log::debug!(
+            "ASR completion input request={request_id:?} source={source_session:?} segment={segment_id:?} turn={:?} kind={kind:?} model={:?} samples={} peak={peak:.6} normalize={}",
+            target.allocated_turn_id(),
+            route.model,
+            request.audio.len(),
+            config.asr.normalize_input_audio,
+        );
+    }
+    let step_started = Instant::now();
+    let step = asr.execute_step(
         &crate::recognition::config::stt_engine_config(config).asr,
         request,
-    ) {
-        Ok(transcript) => AsrResultStatus::Ok(transcript),
+    );
+    // Accumulate before yielding, at Duration precision (not truncated per 80ms).
+    // Other sources' model execution and queue waits are not ASR processing time.
+    *processing_time += step_started.elapsed();
+    let status = match step {
+        Ok(Some(transcript)) => AsrResultStatus::Ok(transcript),
+        Ok(None) => return None,
         Err(err) => {
             emit_asr_warning(handle, &err);
             AsrResultStatus::Failed(err.to_string())
         }
     };
 
-    AsrResult {
+    if kind != parapper_stt_engine::transcription::task::AsrTaskKind::InterimDisplay {
+        match &status {
+            AsrResultStatus::Cancelled => unreachable!("executed ASR cannot be queue-cancelled"),
+            AsrResultStatus::Ok(transcript) => log::debug!(
+                "ASR completion result request={request_id:?} source={source_session:?} segment={segment_id:?} turn={:?} kind={kind:?} model={:?} text_chars={} empty={} elapsed_ms={}",
+                target.allocated_turn_id(),
+                route.model,
+                transcript.text.chars().count(),
+                transcript.text.trim().is_empty(),
+                processing_time.as_millis(),
+            ),
+            AsrResultStatus::Failed(error) => log::warn!(
+                "ASR completion failed request={request_id:?} source={source_session:?} segment={segment_id:?} turn={:?} kind={kind:?} model={:?}: {error}",
+                target.allocated_turn_id(),
+                route.model,
+            ),
+        }
+    }
+    Some(AsrResult {
         request_id,
         kind,
         target,
         route,
         status,
         completed_at_frame,
-        elapsed_millis: started_at.elapsed().as_millis(),
-    }
+        elapsed_millis: processing_time.as_millis(),
+    })
 }
 
 #[cfg(test)]
@@ -652,6 +808,109 @@ mod tests {
             },
         },
     };
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn stream_reset_resolves_accepted_interim_so_completion_can_follow() {
+        for source_scoped in [false, true] {
+            let handle = tauri_test_handle();
+            let config = config_with_missing_model_dir("reset-accepted-request");
+            let stop = Arc::new(AtomicBool::new(false));
+            let worker_stop = stop.clone();
+            let (commands, receiver) = mpsc::channel();
+            let (results, default_output) = mpsc::channel();
+            let (lane_results, lane_output) = mpsc::channel();
+            let output = if source_scoped {
+                &lane_output
+            } else {
+                &default_output
+            };
+            let send_request = |request: AsrRequest| {
+                commands
+                    .send(if source_scoped {
+                        AsrWorkerCommand::RequestFor(Box::new(request), lane_results.clone())
+                    } else {
+                        AsrWorkerCommand::Request(Box::new(request))
+                    })
+                    .unwrap();
+            };
+            let mut request = test_asr_request(91);
+            request.kind = AsrTaskKind::InterimDisplay;
+            request.close_reason = Some(SegmentCloseReason::InterimChunkReached);
+            request.route =
+                RecognitionRoute::from_model(AsrModel::Nemotron3_5AsrStreaming0_6B560MsInt8);
+            if source_scoped {
+                request.target.source_session =
+                    SourceSessionKey::new(7, SourceId::from("speaker-a"));
+            }
+            let expected = AsrResult {
+                request_id: request.request_id,
+                kind: request.kind,
+                target: request.target.clone(),
+                route: request.route,
+                status: AsrResultStatus::Cancelled,
+                completed_at_frame: request.created_at_frame,
+                elapsed_millis: 0,
+            };
+            // Production worker boundary: an accepted interim and EndSilence reset
+            // reach the busy worker together. The driver cannot submit completion
+            // until the accepted interim produces its result (including cancellation).
+            send_request(request.clone());
+            commands
+                .send(if source_scoped {
+                    AsrWorkerCommand::ResetStreamingSessionsForSource(
+                        request.target.source_session.clone(),
+                    )
+                } else {
+                    AsrWorkerCommand::ResetStreamingSessions
+                })
+                .unwrap();
+            let worker = thread::spawn(move || {
+                run_engine_asr_request_worker(
+                    &handle,
+                    &config,
+                    &receiver,
+                    &results,
+                    &worker_stop,
+                    None,
+                );
+            });
+            let result = output.recv_timeout(Duration::from_secs(2));
+            request.request_id = AsrRequestId(92);
+            request.route = RecognitionRoute::from_model(AsrModel::ReazonSpeechK2V2);
+            request.kind = AsrTaskKind::CompletionCheck;
+            request.close_reason = Some(SegmentCloseReason::EndSilenceReached);
+            send_request(request.clone());
+            let completion = output.recv_timeout(Duration::from_secs(2));
+            let extra = output.recv_timeout(Duration::from_millis(50));
+            stop.store(true, Ordering::Release);
+            worker.join().unwrap();
+            assert_eq!(result, Ok(expected), "source_scoped={source_scoped}");
+            let completion = completion.expect("completion must execute after reset");
+            // No model is loaded: failure proves the completion reached execution,
+            // while cancelled interim skipped model execution entirely.
+            assert!(
+                matches!(&completion.status, AsrResultStatus::Failed(reason) if reason.contains("was not preloaded")),
+                "unexpected completion: {completion:?}"
+            );
+            assert_eq!(
+                completion,
+                AsrResult {
+                    request_id: request.request_id,
+                    kind: request.kind,
+                    target: request.target,
+                    route: request.route,
+                    status: completion.status.clone(),
+                    completed_at_frame: request.created_at_frame,
+                    elapsed_millis: completion.elapsed_millis,
+                }
+            );
+            assert_eq!(extra, Err(RecvTimeoutError::Timeout));
+            if source_scoped {
+                assert!(default_output.try_iter().collect::<Vec<_>>().is_empty());
+            }
+        }
+    }
 
     #[cfg(not(target_os = "macos"))]
     #[test]
@@ -1007,6 +1266,7 @@ mod tests {
                 source_audio: source_audio.to_vec(),
                 source_vad_results: vad_results_for_sample_len(end_sample),
                 close_reason: Some(SegmentCloseReason::InterimChunkReached),
+                queued_at: std::time::Instant::now(),
                 created_at_frame: VadFrameIndex(request_id),
             }
         }
@@ -1032,6 +1292,7 @@ mod tests {
                 source_audio: samples.to_vec(),
                 source_vad_results: vad_results_for_sample_len(samples.len()),
                 close_reason: Some(SegmentCloseReason::EndSilenceReached),
+                queued_at: std::time::Instant::now(),
                 created_at_frame: VadFrameIndex(1),
             }
         }
@@ -1299,6 +1560,7 @@ mod tests {
                 source_audio: source_audio.to_vec(),
                 source_vad_results: vad_results_for_sample_len(end_sample),
                 close_reason: Some(SegmentCloseReason::InterimChunkReached),
+                queued_at: std::time::Instant::now(),
                 created_at_frame: VadFrameIndex(request_id),
             }
         }
@@ -1449,6 +1711,7 @@ mod tests {
                 is_speech: true,
             }],
             close_reason: Some(SegmentCloseReason::EndSilenceReached),
+            queued_at: std::time::Instant::now(),
             created_at_frame: VadFrameIndex(1),
         }
     }
@@ -1468,6 +1731,221 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn busy_worker_executes_oldest_source_completions_before_interim_and_routes_every_result() {
+        let handle = tauri_test_handle();
+        let config = config_with_missing_model_dir("completion-priority");
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let (commands, receiver) = mpsc::channel();
+        let (results, default_output) = mpsc::channel();
+        let (lane_results, output) = mpsc::channel();
+        let start = Instant::now();
+        let mut expected = Vec::new();
+        // Commands accumulated while the worker was unavailable. Exercise the
+        // production command drain, scheduler, execution and routed reply path.
+        for (id, source, kind, order) in [
+            (1, "a", AsrTaskKind::InterimDisplay, 0),
+            (2, "b", AsrTaskKind::CompletionCheck, 2),
+            (3, "a", AsrTaskKind::Rerecognition, 1),
+        ] {
+            let mut request = test_asr_request(id);
+            request.kind = kind;
+            request.queued_at = start + Duration::from_millis(order);
+            request
+                .target
+                .set_source_session(SourceSessionKey::new(9, SourceId::from(source)));
+            expected.push((request.request_id, request.kind, request.target.clone()));
+            commands
+                .send(AsrWorkerCommand::RequestFor(
+                    Box::new(request),
+                    lane_results.clone(),
+                ))
+                .unwrap();
+        }
+        let worker = thread::spawn(move || {
+            run_engine_asr_request_worker(
+                &handle,
+                &config,
+                &receiver,
+                &results,
+                &worker_stop,
+                None,
+            );
+        });
+        let replies = (0..expected.len())
+            .map(|_| output.recv_timeout(Duration::from_secs(2)))
+            .collect::<Vec<_>>();
+        let extra = output.recv_timeout(Duration::from_millis(50));
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
+        let actual = replies.into_iter().map(|result| {
+            let result = result.expect("every accepted request must receive a routed reply");
+            assert!(matches!(&result.status, AsrResultStatus::Failed(reason) if reason.contains("was not preloaded")));
+            (result.request_id, result.kind, result.target)
+        }).collect::<Vec<_>>();
+        assert_eq!(
+            actual,
+            vec![
+                expected[2].clone(),
+                expected[1].clone(),
+                expected[0].clone()
+            ]
+        );
+        assert_eq!(extra, Err(RecvTimeoutError::Timeout));
+        assert!(default_output.try_iter().next().is_none());
+    }
+
+    struct InterruptibleModel {
+        operations: Arc<Mutex<Vec<&'static str>>>,
+        on_first_push: Option<(Sender<AsrWorkerCommand>, AsrWorkerCommand)>,
+    }
+
+    impl parapper_models::asr::AsrEngine for InterruptibleModel {
+        fn recognize(&mut self, _: &[f32]) -> anyhow::Result<parapper_models::asr::AsrTranscript> {
+            self.operations.lock().unwrap().push("final");
+            thread::sleep(Duration::from_millis(200));
+            Ok(parapper_models::asr::AsrTranscript::from_text("final"))
+        }
+        fn start_stream(
+            &mut self,
+            _: parapper_models::asr::StreamingSessionId,
+            _: parapper_models::asr::AsrStreamConfig,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn push_stream(
+            &mut self,
+            _: parapper_models::asr::StreamingSessionId,
+            samples: &[f32],
+        ) -> anyhow::Result<parapper_models::asr::AsrTranscript> {
+            assert_eq!(samples.len(), 1280);
+            self.operations.lock().unwrap().push("80ms");
+            if let Some((sender, command)) = self.on_first_push.take() {
+                sender.send(command).unwrap();
+            }
+            Ok(parapper_models::asr::AsrTranscript::from_text("interim"))
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn completion_preempts_after_80ms_without_charging_other_source_work_to_streaming_time() {
+        let handle = tauri_test_handle();
+        let config = ParapperConfig::default();
+        let (commands, receiver) = mpsc::channel();
+        let (results, output) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let operations = Arc::new(Mutex::new(Vec::new()));
+        let mut final_request = test_asr_request(2);
+        final_request
+            .target
+            .set_source_session(SourceSessionKey::new(1, SourceId::from("b")));
+        final_request.kind = AsrTaskKind::CompletionCheck;
+        final_request.route = RecognitionRoute::from_model(AsrModel::ReazonSpeechK2V2);
+        let mut registry = parapper_stt_engine::AsrModelRegistry::default();
+        registry
+            .insert(
+                AsrModel::ReazonSpeechK2V2,
+                Box::new(InterruptibleModel {
+                    operations: operations.clone(),
+                    on_first_push: None,
+                }),
+            )
+            .unwrap();
+        let model = AsrModel::Nemotron3_5AsrStreaming0_6B560MsInt8;
+        registry
+            .insert(
+                model,
+                Box::new(InterruptibleModel {
+                    operations: operations.clone(),
+                    on_first_push: Some((
+                        commands.clone(),
+                        AsrWorkerCommand::Request(Box::new(final_request)),
+                    )),
+                }),
+            )
+            .unwrap();
+        let mut interim = test_asr_request(1);
+        interim.kind = AsrTaskKind::InterimDisplay;
+        interim.close_reason = Some(SegmentCloseReason::InterimChunkReached);
+        interim.route = RecognitionRoute::from_model(model);
+        interim.audio = vec![0.25; 5120];
+        interim.source_audio.clone_from(&interim.audio);
+        interim.vad_results = vec![VadResult {
+            probability: 1.0,
+            is_speech: true,
+        }];
+        interim.source_vad_results.clone_from(&interim.vad_results);
+        commands
+            .send(AsrWorkerCommand::Request(Box::new(interim)))
+            .unwrap();
+        let worker = thread::spawn(move || {
+            run_loaded_asr_worker(
+                &handle,
+                config,
+                &receiver,
+                &results,
+                &worker_stop,
+                AsrExecutionRuntime::new(registry),
+            );
+        });
+        let first = output.recv_timeout(Duration::from_secs(2));
+        let second = output.recv_timeout(Duration::from_secs(2));
+        let extra = output.recv_timeout(Duration::from_millis(50));
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert_eq!(first.request_id, AsrRequestId(2));
+        assert_eq!(second.request_id, AsrRequestId(1));
+        assert!(first.elapsed_millis >= 200);
+        assert!(
+            second.elapsed_millis < 150,
+            "streaming processing time must exclude the other source's 200ms inference: {}",
+            second.elapsed_millis
+        );
+        let actual = operations.lock().unwrap();
+        assert_eq!(&actual[..2], &["80ms", "final"]);
+        assert!(actual[2..].iter().all(|operation| *operation == "80ms"));
+        assert_eq!(extra, Err(RecvTimeoutError::Timeout));
+    }
+
+    #[test]
+    fn queued_completions_precede_interims_across_models_and_keep_occurrence_order() {
+        let mut pending = PendingAsrRequests::default();
+        let start = Instant::now();
+        // The older completion reaches the shared worker later, after waiting
+        // in its source driver. Neither completion may be merged or dropped.
+        for (id, source, kind, age) in [
+            (1, "a", AsrTaskKind::InterimDisplay, 0),
+            (2, "b", AsrTaskKind::CompletionCheck, 20),
+            (3, "a", AsrTaskKind::Rerecognition, 10),
+            (4, "b", AsrTaskKind::InterimDisplay, 30),
+            (5, "a", AsrTaskKind::CompletionCheck, 10),
+        ] {
+            let mut request = test_asr_request(id);
+            request.kind = kind;
+            request.queued_at = start + Duration::from_millis(age);
+            request
+                .target
+                .set_source_session(SourceSessionKey::new(1, SourceId::from(source)));
+            request.route = RecognitionRoute::from_model(if source == "a" {
+                AsrModel::ReazonSpeechK2V2
+            } else {
+                AsrModel::NemoParakeetTdt0_6BV2Int8
+            });
+            pending.push(Box::new(request), None);
+        }
+        let mut ids = Vec::new();
+        while let Some(request) = pending.pop() {
+            ids.push(request.request.request_id.0);
+        }
+        assert_eq!(ids, vec![3, 5, 2, 1, 4]);
+    }
+
     #[test]
     fn pooled_dispatch_rotates_sources_while_preserving_each_source_fifo() {
         let source_a = SourceSessionKey::new(1, SourceId::from("source-a"));
@@ -1481,6 +1959,7 @@ mod tests {
             (4, source_b.clone()),
         ] {
             let mut request = test_asr_request(id);
+            request.kind = AsrTaskKind::InterimDisplay;
             request.route = RecognitionRoute::from_model(model_one);
             request.target.set_source_session(source);
             pending.push(Box::new(request), None);
@@ -1507,6 +1986,7 @@ mod tests {
             (4, source_b.clone(), model_two),
         ] {
             let mut request = test_asr_request(id);
+            request.kind = AsrTaskKind::InterimDisplay;
             request.route = RecognitionRoute::from_model(model);
             request.target.set_source_session(source);
             pending.push(Box::new(request), None);
@@ -1571,26 +2051,30 @@ mod tests {
     }
 
     #[test]
-    fn pooled_source_reset_discards_only_queued_requests_for_that_source() {
+    fn source_reset_cancels_only_interim_and_preserves_completion_and_other_sources() {
         let source_a = SourceSessionKey::new(8, SourceId::from("source-a"));
         let source_b = SourceSessionKey::new(8, SourceId::from("source-b"));
         let mut pending = PendingAsrRequests::default();
-        for (id, source) in [(51, source_a.clone()), (52, source_b.clone())] {
+        for (id, source, kind) in [
+            (51, source_a.clone(), AsrTaskKind::InterimDisplay),
+            (52, source_a.clone(), AsrTaskKind::CompletionCheck),
+            (53, source_a.clone(), AsrTaskKind::Rerecognition),
+            (54, source_b, AsrTaskKind::InterimDisplay),
+        ] {
             let mut request = test_asr_request(id);
             request.target.set_source_session(source);
+            request.kind = kind;
             pending.push(Box::new(request), None);
         }
-        pending.remove_source(&source_a);
+        pending.cancel_interim(Some(&source_a));
+        let mut received = Vec::new();
+        while let Some(pending) = pending.pop() {
+            received.push((pending.request.request_id.0, pending.cancelled));
+        }
         assert_eq!(
-            pending
-                .pop()
-                .expect("other source remains queued")
-                .request
-                .request_id
-                .0,
-            52
+            received,
+            vec![(51, true), (52, false), (53, false), (54, false)]
         );
-        assert!(pending.pop().is_none());
     }
 
     #[cfg(not(target_os = "macos"))]

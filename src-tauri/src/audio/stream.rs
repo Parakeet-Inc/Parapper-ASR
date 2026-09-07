@@ -135,7 +135,7 @@ pub(crate) struct InputChunk {
     pub samples: Vec<f32>,
     #[allow(
         dead_code,
-        reason = "preserved at the demux/lane boundary for source metrics and discontinuity detection"
+        reason = "preserved at the demux/lane boundary for Phase 2 source metrics and discontinuity detection"
     )]
     pub(crate) capture_sequence: Option<CaptureSequence>,
     _queue_permit: Option<InputQueuePermit>,

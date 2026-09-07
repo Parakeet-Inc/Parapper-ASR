@@ -26,6 +26,7 @@ pub(crate) enum VadState {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct VadStateEvent {
+    pub source_id: Option<parapper_stt_engine::SourceId>,
     pub state: VadState,
     pub probability: f32,
 }

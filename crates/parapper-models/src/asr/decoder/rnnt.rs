@@ -3803,6 +3803,72 @@ mod tests {
     }
 
     #[test]
+    fn rnnt_scores_short_name_at_eos_and_replaces_it_when_full_name_completes() {
+        use super::super::hotword::{HotwordPathKind, HotwordTokenPath};
+        struct NameNetwork;
+        impl StatelessRnntNetwork for NameNetwork {
+            fn logits(&mut self, encoder_frame: &[f32], contexts: &[[i64; 2]]) -> Result<Vec<f32>> {
+                let values = if encoder_frame[0] == 0.0 {
+                    [-20.0, 5.0, -20.0]
+                } else {
+                    [-20.0, -20.0, 5.0]
+                };
+                Ok(contexts.iter().flat_map(|_| values).collect())
+            }
+        }
+        let graph = HotwordContextGraph::from_token_paths_with_phrase_multiplier(
+            [(vec![1], 10.0), (vec![1, 2], 100.0), (vec![2], 5.0)]
+                .into_iter()
+                .enumerate()
+                .map(|(entry_id, (tokens, multiplier))| HotwordTokenPath {
+                    tokens,
+                    entry_id,
+                    surface: format!("name-{entry_id}"),
+                    kind: HotwordPathKind::Surface,
+                    phrase_score: Some(multiplier),
+                })
+                .collect(),
+            100.0,
+        )
+        .unwrap();
+        let config = StatelessRnntBeamConfig {
+            final_length_normalization: StatelessRnntLengthNormalization::Raw,
+            ..StatelessRnntBeamConfig::model_reference(1, 0)
+        };
+        for (frames, tokens, expected_bonus) in [
+            (vec![0.0], vec![1], 10.0_f32.ln()),
+            (vec![0.0, 1.0], vec![1, 2], 100.0_f32.ln()),
+        ] {
+            let baseline = modified_beam_search_stateless_with_config(
+                &mut NameNetwork,
+                &frames,
+                frames.len(),
+                1,
+                3,
+                0,
+                config,
+            )
+            .unwrap();
+            let biased = modified_beam_search_stateless_with_hotwords_and_search_options(
+                &mut NameNetwork,
+                &frames,
+                frames.len(),
+                1,
+                3,
+                0,
+                config,
+                &graph,
+                StatelessRnntTopTokenAlgorithm::CutoffBinarySearch,
+                StatelessRnntScoreNormalization::SparseLogNormalizer,
+            )
+            .unwrap();
+            assert_eq!(biased[0].token_ids, tokens);
+            assert_eq!(biased[0].timestamps, baseline[0].timestamps);
+            assert!((biased[0].score - baseline[0].score - expected_bonus).abs() < 1e-5);
+        }
+    }
+
+    #[test]
     fn hotword_state_keeps_histories_with_the_same_acoustic_state_distinct() {
         let mut network = ConvergingStateNetwork {
             contexts_by_frame: Vec::new(),

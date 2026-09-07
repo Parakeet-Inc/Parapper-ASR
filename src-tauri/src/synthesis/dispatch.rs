@@ -225,7 +225,12 @@ impl TtsManager {
                 }
                 state.queue.pop().expect("TTS request")
             };
-            process_speech_request(item.handle.as_ref(), item.request);
+            if !crate::delivery::cancellation::is_cancelled(
+                item.handle.as_ref(),
+                &item.request.source_meta,
+            ) {
+                process_speech_request(item.handle.as_ref(), item.request);
+            }
         }
     }
 }

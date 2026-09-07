@@ -26,6 +26,7 @@ import type {
   RecognizedTextEvent,
   SttProfileConfig,
 } from "../lib/types";
+import { createVolumeUpdates } from "../lib/volume-updates";
 
 import IconVolumeOff from "~icons/material-symbols/volume-off";
 import IconVolumeUp from "~icons/material-symbols/volume-up";
@@ -240,9 +241,19 @@ export const SttProfileVolumeRow: React.FC<SttProfileVolumeRowProps> = ({
 }) => {
   const { t } = useTranslation();
   const [volumeDraft, setVolumeDraft] = useState(profile.input.volume_percent);
+  const sendVolume = useRef(onSetVolume);
+  sendVolume.current = onSetVolume;
+  const [volumeUpdates] = useState(() =>
+    createVolumeUpdates(profile.input.volume_percent, (value) =>
+      sendVolume.current(profile.id, value),
+    ),
+  );
+  useEffect(() => () => volumeUpdates.cancel(), [volumeUpdates]);
   useEffect(() => {
-    setVolumeDraft(profile.input.volume_percent);
-  }, [profile.id, profile.input.volume_percent]);
+    if (volumeUpdates.sync(profile.input.volume_percent)) {
+      setVolumeDraft(profile.input.volume_percent);
+    }
+  }, [profile.input.volume_percent, volumeUpdates]);
 
   const inputLevelColor = getInputLevelColor(
     level.inputLevel,
@@ -297,8 +308,10 @@ export const SttProfileVolumeRow: React.FC<SttProfileVolumeRowProps> = ({
         step={1}
         label={(value) => `${value}%`}
         style={{ flex: "1 1 10rem", minWidth: 96 }}
-        onChange={setVolumeDraft}
-        onChangeEnd={(value) => onSetVolume(profile.id, value)}
+        onChange={(value) => {
+          setVolumeDraft(value);
+          volumeUpdates.push(value);
+        }}
       />
       <Box
         role="img"

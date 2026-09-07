@@ -8,8 +8,8 @@ use crate::{
         },
         reducer::{
             AsrRequestStaleInput, AsrResultAction, AsrResultCompletionAfterTranscript,
-            AsrResultCompletionFailureAction, AsrResultReductionInput,
-            AsrResultRerecognitionPurpose, reduce_asr_result_for_resolved_turn,
+            AsrResultReductionInput, AsrResultRerecognitionPurpose,
+            reduce_asr_result_for_resolved_turn,
         },
         route::{
             AsrRouteInput, RecognitionRoute, RecognitionRouteSelection, TurnRouteInput,
@@ -57,6 +57,7 @@ impl RecognitionSession {
             source_vad_results,
             reason,
             range: AudioRange::new(start_sample, end_sample),
+            queued_at: std::time::Instant::now(),
             created_at_frame: VadFrameIndex(self.counters.next_vad_frame_index),
         };
         if reason == SegmentCloseReason::InterimResultSilenceReached {
@@ -168,6 +169,16 @@ impl RecognitionSession {
                 request.request_id,
                 request.kind,
             );
+            if request.kind != AsrTaskKind::InterimDisplay {
+                if let Some(turn_id) = self.turn_store.resolve_target(&request.target) {
+                    self.finalize_empty_turn(turn_id.0, crate::EmptyFinalReason::SubmissionFailed);
+                } else {
+                    self.turn_store.closed_candidates.insert((
+                        request.target.source_session,
+                        request.target.first_segment_id,
+                    ));
+                }
+            }
             return;
         }
         self.requests.in_flight_request = Some(request);
@@ -179,6 +190,13 @@ impl RecognitionSession {
         loop {
             let plan =
                 take_next_request_segment_plan(&planner_config, &mut self.pending.asr_segments)?;
+            if self
+                .turn_store
+                .closed_candidates
+                .contains(&(self.source_session().clone(), Some(plan.first_segment_id())))
+            {
+                continue;
+            }
             let range = plan.range();
             if range.end_sample <= self.turn_store.confirmed_until_sample {
                 log::warn!(
@@ -188,35 +206,23 @@ impl RecognitionSession {
                 );
                 continue;
             }
-            // Keep the segment-derived projection for legacy request
-            // observers. It is not an allocation: `turn_target` remains New
-            // until a usable transcript is applied.
-            let projected_turn_id = plan.target_turn_id(
-                &planner_config,
-                self.turn_store.open_turn_id,
-                self.turn_store.open_turn_accepts_root_segment,
-            );
             let mut turn_target = plan.target_for_request(
                 &planner_config,
                 self.turn_store.open_turn_id,
                 self.turn_store.open_turn_accepts_root_segment,
             );
-            let target_turn_id = projected_turn_id;
             if matches!(turn_target, crate::transcription::task::AsrTurnTarget::New)
-                && self.turn_store.turns.contains_key(&projected_turn_id)
+                && let Some(id) = self
+                    .turn_store
+                    .resolve_candidate(self.source_session(), Some(plan.first_segment_id()))
             {
-                turn_target = crate::transcription::task::AsrTurnTarget::Existing(crate::TurnId(
-                    projected_turn_id,
-                ));
+                turn_target = crate::transcription::task::AsrTurnTarget::Existing(id);
             }
             let route_turn_id = match turn_target {
-                crate::transcription::task::AsrTurnTarget::New => 0,
-                crate::transcription::task::AsrTurnTarget::Existing(turn_id) => turn_id.0,
+                crate::transcription::task::AsrTurnTarget::New => None,
+                crate::transcription::task::AsrTurnTarget::Existing(id) => Some(id.0),
             };
-            if self.turn_store.finalized_turns.contains(&target_turn_id) {
-                log::warn!(
-                    "Dropping pending ASR segment plan for finalized turn: turn_id={target_turn_id} range={range:?}",
-                );
+            if route_turn_id.is_some_and(|id| self.turn_store.closed_turns.contains(&id)) {
                 continue;
             }
             let source_audio = plan.source_audio();
@@ -226,12 +232,15 @@ impl RecognitionSession {
                 plan.first_reason(),
                 source_audio.as_slice(),
             );
-            let revision = *self.turn_store.revisions.get(&route_turn_id).unwrap_or(&0);
+            let revision = route_turn_id
+                .and_then(|id| self.turn_store.revisions.get(&id))
+                .copied()
+                .unwrap_or(0);
             let request_id = AsrRequestId(self.take_next_request_id());
             let mut request = plan.into_request(
                 &planner_config,
                 request_id,
-                target_turn_id,
+                turn_target,
                 revision,
                 RecognitionRouteSelection {
                     route: route_selection.route,
@@ -239,7 +248,6 @@ impl RecognitionSession {
                 },
             );
             request.target.turn_target = turn_target;
-            request.target.turn_id = crate::TurnId(target_turn_id);
             request
                 .target
                 .set_source_session(self.source_session().clone());
@@ -249,16 +257,14 @@ impl RecognitionSession {
 
     fn route_selection_for_asr_request(
         &mut self,
-        turn_id: u64,
+        turn_id: Option<u64>,
         kind: AsrTaskKind,
         close_reason: SegmentCloseReason,
         request_audio: &[f32],
     ) -> RecognitionRouteSelection {
         let current_route = self.route_hint_for_request(turn_id);
-        let draft_audio = self
-            .turn_store
-            .turns
-            .get(&turn_id)
+        let draft_audio = turn_id
+            .and_then(|id| self.turn_store.turns.get(&id))
             .map(|turn| turn.draft().full_audio.as_slice());
         let language_id = self
             .io
@@ -280,10 +286,9 @@ impl RecognitionSession {
         )
     }
 
-    fn route_hint_for_request(&self, turn_id: u64) -> Option<RecognitionRoute> {
-        self.turn_store
-            .turns
-            .get(&turn_id)
+    fn route_hint_for_request(&self, turn_id: Option<u64>) -> Option<RecognitionRoute> {
+        turn_id
+            .and_then(|id| self.turn_store.turns.get(&id))
             .and_then(|turn| turn.draft().route)
             .or(self.turn_store.last_recognition_route)
     }
@@ -351,17 +356,21 @@ impl RecognitionSession {
         result: &AsrResult,
         request: &AsrRequest,
     ) -> AsrResultAction {
-        let resolved_turn_id = self.resolved_new_turn_id(request);
+        let resolved_turn_id = self.resolved_turn_id(request);
+        log::debug!(
+            "ASR result identity source={:?} request={:?} segment={:?} resolved_turn={resolved_turn_id:?} kind={:?}",
+            request.target.source_session,
+            request.request_id,
+            request.target.last_segment_id,
+            request.kind
+        );
         reduce_asr_result_for_resolved_turn(
             result,
             request,
             AsrResultReductionInput {
                 stale_input: self.stale_input_for_request(request, resolved_turn_id),
                 completion_has_non_empty_draft: request.kind == AsrTaskKind::CompletionCheck
-                    && self.turn_has_non_empty_draft(
-                        resolved_turn_id.unwrap_or(request.target.turn_id.0),
-                    ),
-                completion_failure_action: self.completion_failure_action_for_request(),
+                    && resolved_turn_id.is_some_and(|id| self.turn_has_non_empty_draft(id)),
                 completion_rerecognition_purpose: self
                     .rerecognition_purpose_after_completion()
                     .map(result_purpose_from_runtime),
@@ -374,20 +383,10 @@ impl RecognitionSession {
         )
     }
 
-    fn resolved_new_turn_id(&self, request: &AsrRequest) -> Option<u64> {
-        if !matches!(
-            request.target.turn_target,
-            crate::transcription::task::AsrTurnTarget::New
-        ) {
-            return None;
-        }
+    pub(crate) fn resolved_turn_id(&self, request: &AsrRequest) -> Option<u64> {
         self.turn_store
-            .pending_new_turns
-            .get(&(
-                request.target.source_session.clone(),
-                request.target.first_segment_id,
-            ))
-            .copied()
+            .resolve_target(&request.target)
+            .map(|id| id.0)
     }
 
     fn apply_asr_result_action(&mut self, request: &AsrRequest, action: AsrResultAction) {
@@ -400,21 +399,32 @@ impl RecognitionSession {
                     "Ignoring ASR result that does not match the current in-flight request: result_id={result_request_id:?} in_flight_id={in_flight_request_id:?}",
                 );
             }
-            AsrResultAction::DropStaleResult
-            | AsrResultAction::DropUnusableInterim
-            | AsrResultAction::DropUnusableCompletionWithoutDraft => {}
-            AsrResultAction::FallbackCompletionWithNamo { turn_id } => {
-                self.complete_or_continue_turn_with_namo(turn_id);
+            AsrResultAction::DropStaleResult | AsrResultAction::DropUnusableInterim => {}
+            AsrResultAction::DropUnusableCompletionWithoutDraft => {
+                self.turn_store.closed_candidates.insert((
+                    request.target.source_session.clone(),
+                    request.target.first_segment_id,
+                ));
             }
-            AsrResultAction::FallbackCompletionWithoutGrammar { turn_id } => {
-                self.complete_turn_without_grammar(turn_id);
+            AsrResultAction::FinalizeEmptyTurn { turn_id, reason } => {
+                self.requests.pending_rerecognition_purpose = None;
+                self.finalize_empty_turn(turn_id, reason);
             }
-            AsrResultAction::FallbackCompletionKeepOpen { turn_id } => {
-                self.keep_turn_open(turn_id, true);
-            }
-            AsrResultAction::FallbackRerecognition { turn_id, purpose } => {
-                self.requests.pending_rerecognition_purpose.take();
-                self.apply_rerecognition_follow_up(turn_id, purpose);
+            AsrResultAction::RerecognizeUnusableCompletion { turn_id, purpose } => {
+                // Segment recognition is not the final whole-Turn decision. Preserve
+                // its audio for the already-configured final pass, without publishing text.
+                self.apply_segment_transcript(
+                    request,
+                    parapper_models::asr::AsrTranscript::from_text(""),
+                    0,
+                );
+                if !self.dispatch_rerecognition_for_turn_if_idle_since(
+                    turn_id,
+                    runtime_purpose_from_result(purpose),
+                    request.queued_at,
+                ) {
+                    self.finalize_empty_turn(turn_id, crate::EmptyFinalReason::SubmissionFailed);
+                }
             }
             AsrResultAction::ApplyInterimTranscript {
                 transcript,
@@ -422,17 +432,7 @@ impl RecognitionSession {
             } => {
                 let turn_id = self.apply_segment_transcript(request, transcript, elapsed_millis);
                 self.emit_turn_output(turn_id, false);
-                let previous_open_turn_id = self.turn_store.open_turn_id;
-                if self
-                    .turn_store
-                    .open_turn_id
-                    .is_none_or(|open_turn_id| open_turn_id <= turn_id)
-                {
-                    self.turn_store.open_turn_id = Some(turn_id);
-                    if previous_open_turn_id != Some(turn_id) {
-                        self.turn_store.open_turn_accepts_root_segment = false;
-                    }
-                }
+                self.open_interim_turn(turn_id);
             }
             AsrResultAction::ApplyCompletionTranscript {
                 transcript,
@@ -442,12 +442,18 @@ impl RecognitionSession {
                 let turn_id = self.apply_segment_transcript(request, transcript, elapsed_millis);
                 match after_transcript {
                     AsrResultCompletionAfterTranscript::RerecognizeIfIdle(purpose) => {
-                        if self.dispatch_rerecognition_for_turn_if_idle(
+                        if self.dispatch_rerecognition_for_turn_if_idle_since(
                             turn_id,
                             runtime_purpose_from_result(purpose),
+                            request.queued_at,
                         ) {
                             return;
                         }
+                        self.finalize_empty_turn(
+                            turn_id,
+                            crate::EmptyFinalReason::SubmissionFailed,
+                        );
+                        return;
                     }
                     AsrResultCompletionAfterTranscript::CompleteWithoutGrammar => {}
                 }
@@ -459,14 +465,39 @@ impl RecognitionSession {
                 purpose,
             } => {
                 self.requests.pending_rerecognition_purpose.take();
+                if let Some(pending) = self.pending.finalization.as_mut()
+                    && Some(crate::TurnId(pending.turn_id())) == request.target.allocated_turn_id()
+                {
+                    pending.needs_asr = false;
+                }
                 self.apply_rerecognition_transcript(
                     request,
                     transcript,
                     elapsed_millis,
-                    purpose == AsrResultRerecognitionPurpose::GrammarAfterCompletion,
+                    purpose == AsrResultRerecognitionPurpose::GrammarAfterCompletion
+                        && !self.resolved_turn_id(request).is_some_and(|turn_id| {
+                            self.turn_store.frozen_timeout_ranges.contains_key(&turn_id)
+                        }),
                 );
-                self.apply_rerecognition_follow_up(request.target.turn_id.0, purpose);
+                self.apply_rerecognition_follow_up(
+                    request
+                        .target
+                        .allocated_turn_id()
+                        .expect("rerecognition owns a Turn")
+                        .0,
+                    purpose,
+                );
             }
+        }
+    }
+
+    fn open_interim_turn(&mut self, turn_id: u64) {
+        if self.turn_store.frozen_timeout_ranges.contains_key(&turn_id) {
+            return;
+        }
+        if self.turn_store.open_turn_id.is_none_or(|id| id < turn_id) {
+            self.turn_store.open_turn_id = Some(turn_id);
+            self.turn_store.open_turn_accepts_root_segment = false;
         }
     }
 
@@ -475,37 +506,23 @@ impl RecognitionSession {
         request: &AsrRequest,
         resolved_turn_id: Option<u64>,
     ) -> AsrRequestStaleInput {
-        let is_new = matches!(
-            request.target.turn_target,
-            crate::transcription::task::AsrTurnTarget::New
-        );
-        let effective_turn_id = resolved_turn_id.unwrap_or(request.target.turn_id.0);
-        let is_unresolved_new = is_new && resolved_turn_id.is_none();
         AsrRequestStaleInput {
-            current_revision: if is_unresolved_new {
-                0
-            } else {
-                *self
-                    .turn_store
-                    .revisions
-                    .get(&effective_turn_id)
-                    .unwrap_or(&0)
-            },
+            current_revision: resolved_turn_id
+                .and_then(|id| self.turn_store.revisions.get(&id))
+                .copied()
+                .unwrap_or(0),
             confirmed_until_sample: self.turn_store.confirmed_until_sample,
-            target_turn_is_finalized: !is_unresolved_new
-                && self.turn_store.finalized_turns.contains(&effective_turn_id),
-            turn_route: if is_unresolved_new {
-                None
-            } else {
-                self.turn_store
-                    .turns
-                    .get(&effective_turn_id)
-                    .and_then(|turn| turn.draft().route)
-                    .filter(|route| {
-                        request.kind == AsrTaskKind::InterimDisplay
-                            || !route.model.is_interim_only()
-                    })
-            },
+            target_turn_is_finalized: self.turn_store.closed_candidates.contains(&(
+                request.target.source_session.clone(),
+                request.target.first_segment_id,
+            )) || resolved_turn_id
+                .is_some_and(|id| self.turn_store.closed_turns.contains(&id)),
+            turn_route: resolved_turn_id
+                .and_then(|id| self.turn_store.turns.get(&id))
+                .and_then(|turn| turn.draft().route)
+                .filter(|route| {
+                    request.kind == AsrTaskKind::InterimDisplay || !route.model.is_interim_only()
+                }),
             last_recognition_route: self.turn_store.last_recognition_route,
             default_route: RecognitionRoute::from_model(self.config.asr.model),
             split_route: crate::transcription::route::configured_split_route(
@@ -520,6 +537,10 @@ impl RecognitionSession {
         turn_id: u64,
         purpose: AsrResultRerecognitionPurpose,
     ) {
+        if self.turn_store.frozen_timeout_ranges.contains_key(&turn_id) {
+            self.finalize_timeout_turn_after_rerecognition(turn_id);
+            return;
+        }
         match purpose {
             AsrResultRerecognitionPurpose::GrammarAfterCompletion => {
                 self.process_grammar_boundaries_after_rerecognition(turn_id);
@@ -539,23 +560,13 @@ impl RecognitionSession {
             .get(&turn_id)
             .is_some_and(|turn| !turn.draft().combined_text.trim().is_empty())
     }
-
-    fn completion_failure_action_for_request(&self) -> AsrResultCompletionFailureAction {
-        match self.config.turn.detector {
-            crate::turn::TurnDetector::Namo => AsrResultCompletionFailureAction::DecideWithNamo,
-            crate::turn::TurnDetector::Morph => AsrResultCompletionFailureAction::KeepOpen,
-            crate::turn::TurnDetector::Simple => {
-                AsrResultCompletionFailureAction::CompleteWithoutGrammar
-            }
-        }
-    }
 }
 
 #[cfg(test)]
 fn is_stale_asr_request_for_runtime(runtime: &RecognitionSession, request: &AsrRequest) -> bool {
     crate::transcription::reducer::is_stale_asr_request(
         request,
-        runtime.stale_input_for_request(request, None),
+        runtime.stale_input_for_request(request, runtime.resolved_turn_id(request)),
     )
 }
 
@@ -902,6 +913,7 @@ mod tests {
             vad_results,
             reason,
             range: AudioRange::new(GlobalSampleIndex(range.start), GlobalSampleIndex(range.end)),
+            queued_at: std::time::Instant::now(),
             created_at_frame: VadFrameIndex(segment_id),
         }
     }
@@ -929,6 +941,7 @@ mod tests {
             source_audio: vec![1.0; usize::try_from(range.end - range.start).unwrap()],
             source_vad_results: vec![vad(true)],
             close_reason: Some(SegmentCloseReason::EndSilenceReached),
+            queued_at: std::time::Instant::now(),
             created_at_frame: VadFrameIndex(1),
         }
     }
