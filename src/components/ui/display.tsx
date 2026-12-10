@@ -2,26 +2,12 @@ import { Text, Tooltip } from "@mantine/core";
 import type React from "react";
 import type { ReactNode } from "react";
 
-import type { ParapperConfig, RecognizedTextEvent } from "../../lib/types";
+import type { RecognizedTextEvent } from "../../application/types";
 
 export const configuredLimit = (
   value: number | null | undefined,
   fallback: number,
 ) => (value === undefined ? fallback : value);
-
-const LEVEL_METER_MIN_DB = -50;
-
-const linearToDb = (linear: number, minDb = LEVEL_METER_MIN_DB) => {
-  if (!Number.isFinite(linear) || linear <= 0) {
-    return minDb;
-  }
-  return Math.max(20 * Math.log10(linear), minDb);
-};
-
-export const levelToProgress = (linear: number) => {
-  const db = linearToDb(linear);
-  return ((db - LEVEL_METER_MIN_DB) / -LEVEL_METER_MIN_DB) * 100;
-};
 
 export const trimRecognizedTextLog = (
   texts: RecognizedTextEvent[],
@@ -66,8 +52,3 @@ export const DisabledReasonTooltip: React.FC<{
     <span style={{ display: "block", width: "100%" }}>{children}</span>
   </Tooltip>
 );
-
-export const configsEqual = (
-  left: ParapperConfig | null,
-  right: ParapperConfig | null,
-) => JSON.stringify(left) === JSON.stringify(right);

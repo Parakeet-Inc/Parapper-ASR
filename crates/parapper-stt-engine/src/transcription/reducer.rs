@@ -329,7 +329,7 @@ mod tests {
             source_audio: vec![0.0; 10],
             source_vad_results: Vec::new(),
             close_reason: None,
-            queued_at: std::time::Instant::now(),
+            queued_at: web_time::Instant::now(),
             created_at_frame: VadFrameIndex(1),
         }
     }

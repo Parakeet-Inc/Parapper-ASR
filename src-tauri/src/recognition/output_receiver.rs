@@ -85,6 +85,7 @@ mod tests {
             phrase: vec![0.5].into(),
             text: format!("update {sequence}"),
             source_asr_model: AsrModel::NemoParakeetTdt0_6BV2Int8,
+            source_asr_latency_ms: None,
             source_language: AsrLanguage::English,
             detected_language: None,
             meta: RecognizedTextMeta::replace_turn(

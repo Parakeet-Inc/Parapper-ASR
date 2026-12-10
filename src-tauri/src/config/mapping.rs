@@ -7,7 +7,7 @@ pub use parapper_models::{
     },
 };
 
-use super::AsrModel;
+pub(crate) const DEFAULT_STT_PROFILE_ID: &str = "stt-profile-1";
 
 pub(crate) const fn translation_language_from_asr_language(
     language: parapper_models::asr::AsrLanguage,
@@ -20,10 +20,35 @@ pub(crate) const fn translation_language_from_asr_language(
     }
 }
 
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MappingInput {
+    #[default]
+    Unassigned,
+    All,
+    Profile {
+        id: String,
+    },
+}
+
+impl MappingInput {
+    pub(crate) fn is_assigned(&self) -> bool {
+        !matches!(self, Self::Unassigned)
+    }
+
+    pub(crate) fn matches(&self, source_id: &str) -> bool {
+        match self {
+            Self::Unassigned => false,
+            Self::All => true,
+            Self::Profile { id } => id == source_id,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct TranslationMapping {
     pub id: String,
-    pub source_asr_model: Option<AsrModel>,
+    pub input_source: MappingInput,
     pub backend: TranslationBackend,
     pub local_model: LocalTranslationModel,
     pub source_lang: TranslationLanguage,
@@ -38,7 +63,8 @@ impl<'de> Deserialize<'de> for TranslationMapping {
         #[derive(Deserialize)]
         struct TranslationMappingWire {
             id: String,
-            source_asr_model: Option<AsrModel>,
+            #[serde(default)]
+            input_source: MappingInput,
             #[serde(default)]
             backend: TranslationBackend,
             #[serde(default)]
@@ -55,7 +81,7 @@ impl<'de> Deserialize<'de> for TranslationMapping {
         else {
             return Ok(Self {
                 id: String::new(),
-                source_asr_model: wire.source_asr_model,
+                input_source: wire.input_source,
                 backend: wire.backend,
                 local_model: wire.local_model,
                 source_lang: TranslationLanguage::Ja,
@@ -66,16 +92,11 @@ impl<'de> Deserialize<'de> for TranslationMapping {
             .source_lang
             .as_deref()
             .and_then(TranslationLanguage::from_code)
-            .or_else(|| {
-                wire.source_asr_model
-                    .and_then(|model| translation_language_from_asr_language(model.language()))
-                    .filter(|source_lang| *source_lang != target_lang)
-            })
             .unwrap_or_else(|| target_lang.other());
 
         Ok(Self {
             id: wire.id,
-            source_asr_model: wire.source_asr_model,
+            input_source: wire.input_source,
             backend: wire.backend,
             local_model: wire.local_model,
             source_lang,
@@ -133,7 +154,9 @@ pub struct SpeechMapping {
     pub id: String,
     pub source_kind: SpeechSourceKind,
     #[serde(default)]
-    pub source_asr_model: Option<AsrModel>,
+    pub input_source: MappingInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_lang: Option<String>,
     pub target_lang: Option<String>,
     #[serde(default)]
     pub backend: SpeechBackend,

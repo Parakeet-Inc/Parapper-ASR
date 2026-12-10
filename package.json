@@ -1,15 +1,24 @@
 {
   "name": "parapper",
   "private": true,
-  "version": "0.5.1",
+  "version": "0.6.0",
   "license": "MIT",
   "type": "module",
   "scripts": {
+    "android:init": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tauri-android.ps1 init",
+    "android:check": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tauri-android.ps1 check",
+    "android:dev": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tauri-android.ps1 dev",
+    "android:build": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tauri-android.ps1 build",
+    "android:apk": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tauri-android.ps1 build --debug",
+    "android:apk:release": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tauri-android.ps1 apk-release",
     "tauri": "tauri",
     "dev": "vite --host 127.0.0.1 --port 5174 --strictPort",
     "dev:web-preview": "vite --config vite.web-preview.config.ts --host 127.0.0.1 --port 5175 --strictPort",
+    "dev:browser": "node scripts/prepare-browser.mjs && vite --config vite.browser.config.ts --host 127.0.0.1 --port 5176 --strictPort",
     "build": "pnpm generate-license && tsc -b && vite build",
     "build:web-preview": "tsc -b && vite build --config vite.web-preview.config.ts",
+    "build:browser": "node scripts/prepare-browser.mjs && tsc -b && vite build --config vite.browser.config.ts",
+    "build:browser:public-space": "node scripts/prepare-browser.mjs --public-space && tsc -b && vite build --config vite.browser.config.ts --mode public-space --outDir ../target/browser-public-space-dist",
     "build:msi": "pnpm tauri build --target x86_64-pc-windows-msvc --bundles msi",
     "generate-license": "cargo run -p scripts --bin generate_license",
     "preview": "vite preview",
@@ -27,10 +36,17 @@
     "@tauri-apps/api": "2.9.0",
     "@tauri-apps/plugin-dialog": "2.4.2",
     "@tauri-apps/plugin-log": "2.7.1",
-    "i18next": "^26.0.8",
+    "i18next": "^26.3.4",
+    "onnxruntime-web": "1.27.0",
     "react": "18.2.0",
     "react-dom": "18.2.0",
     "react-i18next": "^17.0.4"
+  },
+  "pnpm": {
+    "overrides": {
+      "@typescript-eslint/typescript-estree>minimatch": "^11.0.10",
+      "eslint>cross-spawn": "^7.1.1"
+    }
   },
   "devDependencies": {
     "@eslint/js": "^9.39.4",
@@ -40,7 +56,7 @@
     "@tauri-apps/cli": "2.9.1",
     "@types/react": "18.3.28",
     "@types/react-dom": "18.3.7",
-    "@vitejs/plugin-react": "4.0.0",
+    "@vitejs/plugin-react": "4.7.0",
     "cspell": "^10.0.0",
     "eslint": "^9.39.4",
     "eslint-config-prettier": "^10.1.8",
@@ -49,9 +65,9 @@
     "globals": "^17.5.0",
     "prettier": "^3.8.3",
     "typescript": "5.9.3",
-    "typescript-eslint": "^8.59.0",
+    "typescript-eslint": "^8.72.2",
     "unplugin-icons": "^23.0.1",
-    "vite": "4.5.14",
-    "vitest": "0.34.6"
+    "vite": "6.4.6",
+    "vitest": "4.1.12"
   }
 }

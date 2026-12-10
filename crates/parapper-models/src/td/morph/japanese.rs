@@ -1,6 +1,11 @@
-use std::{io::Read, ops::Range, path::Path};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+use std::{io::Read, ops::Range};
 
 use anyhow::{Context, Result};
+#[cfg(target_arch = "wasm32")]
+use vibrato::{Dictionary, Tokenizer};
+#[cfg(not(target_arch = "wasm32"))]
 use vibrato_rkyv::{Dictionary, LoadMode, Tokenizer};
 
 use crate::{
@@ -12,7 +17,7 @@ use crate::{
     vad::VadResult,
 };
 
-#[derive(Clone)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(Clone))]
 pub struct JapaneseMorphAnalyzer {
     tokenizer: Tokenizer,
 }
@@ -43,6 +48,7 @@ impl JapaneseMorphAnalyzer {
     /// # Errors
     ///
     /// Returns an error when the dictionary cannot be read or decoded.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn from_dictionary_path(path: &Path) -> Result<Self> {
         let dict = Dictionary::from_path(path, LoadMode::TrustCache)
             .with_context(|| format!("Failed to read Vibrato dictionary: {}", path.display()))?;

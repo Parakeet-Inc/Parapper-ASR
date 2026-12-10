@@ -61,6 +61,20 @@ impl SourceSessionKey {
     }
 }
 
+/// The fixed palette used to identify recognition sources in the UI.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SttProfileDisplayColor {
+    #[default]
+    Green,
+    Blue,
+    Violet,
+    Red,
+    Orange,
+    Yellow,
+    White,
+}
+
 /// Immutable identity captured when a recognition source runtime starts.
 ///
 /// `channel_index` is absent for the existing averaged-mono input path, where no
@@ -71,6 +85,8 @@ pub struct SourceIdentitySnapshot {
     pub speaker_label: String,
     pub capture_endpoint_id: String,
     pub channel_index: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_color: Option<SttProfileDisplayColor>,
 }
 
 impl SourceIdentitySnapshot {
@@ -86,6 +102,7 @@ impl SourceIdentitySnapshot {
             speaker_label,
             capture_endpoint_id,
             channel_index,
+            display_color: None,
         }
     }
 

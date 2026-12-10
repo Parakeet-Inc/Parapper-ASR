@@ -1,11 +1,16 @@
+#[cfg(target_os = "android")]
+mod android_output;
 mod device;
 mod dispatch;
 mod input;
 mod loopback_permission;
 mod output;
+mod platform_stream;
 mod resampler;
 mod stream;
 
+#[cfg(target_os = "android")]
+pub(crate) use device::MissingInputDevice;
 pub use device::{DeviceInfo, collect_input_devices, collect_output_devices};
 pub use input::{ASR_SAMPLE_RATE, RunningAudioInput};
 #[allow(

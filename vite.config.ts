@@ -37,6 +37,7 @@ const nonFrontendDirectories = [
 ] as const;
 
 export default defineConfig({
+  envPrefix: ["VITE_", "TAURI_ENV_PLATFORM"],
   build: {
     target: "esnext",
   },

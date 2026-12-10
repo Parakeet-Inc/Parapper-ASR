@@ -9,6 +9,16 @@ const RustLicenses = lazy(() => import("./rust-licenses"));
 
 const modelLicenses = [
   {
+    name: "Kanaria v1.0",
+    license: "Apache-2.0",
+    url: "https://huggingface.co/Parakeet-Inc/kanaria",
+  },
+  {
+    name: "Nemotron 3.5 ASR Streaming Japanese",
+    license: "OpenMDW-1.1",
+    url: "https://huggingface.co/Parakeet-Inc/nemotron-3.5-asr-streaming-japanese",
+  },
+  {
     name: "ReazonSpeech K2 v2",
     license: "Apache-2.0",
     url: "https://huggingface.co/reazon-research/reazonspeech-k2-v2",
@@ -136,6 +146,9 @@ export const dictionaryNoticeUrls = [
 
 export const thirdPartyNoticeUrls = [
   "/licenses/THIRD_PARTY_NOTICES.md",
+  "/licenses/hotword-reading/LICENSE-APACHE-2.0.txt",
+  "/licenses/asr/MIT-ModernBERT-Ja-70M.txt",
+  "/licenses/asr/OpenMDW-1.1.txt",
 ] as const;
 
 const LicenseDocuments: React.FC<{

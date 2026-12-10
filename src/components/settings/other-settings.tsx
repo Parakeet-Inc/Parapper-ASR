@@ -18,14 +18,14 @@ import { useTranslation } from "react-i18next";
 import {
   DEFAULT_DEBUG_AUDIO_LOG_LIMIT,
   DEFAULT_RECOGNITION_LOG_LIMIT,
-} from "../../lib/constants";
+} from "../../application/app-state/log-limits";
 import {
   buildRetentionModeOptions,
   type SelectOption,
-} from "../../lib/settings-options";
-import { notificationColor } from "../../lib/theme";
-import type { ConfigPreset, ParapperConfig } from "../../lib/types";
+} from "../../application/config-state/settings-options";
+import type { ConfigPreset, ParapperConfig } from "../../application/types";
 import { DisabledReasonTooltip, settingLabel } from "../ui/display";
+import { notificationColor } from "../ui/theme";
 
 type OtherSettingsProps = {
   config: ParapperConfig;

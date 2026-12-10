@@ -207,7 +207,7 @@ fn enqueue_translation_text_event(
 ) {
     let event = TextEvent {
         source: result.source.clone(),
-        source_asr_model: result.source_asr_model,
+        source_asr_model_id: request.source_asr_model_id.clone(),
         source_language: request.source_language,
         route: request.delivery_route.clone(),
         artifact: TextArtifact::Translation {
@@ -303,7 +303,6 @@ fn spawn_translation_speech_if_needed(
         &translation_event_id(&request.source_recognition_id, target_lang),
         &request.source_meta,
         SpeechTextSource::Translation { target_lang },
-        request.source_asr_model,
         request.is_final,
         translated_text,
     );
@@ -492,6 +491,7 @@ mod tests {
                 previous_segment_id: None,
             },
             source_asr_model: AsrModel::ReazonSpeechK2V2,
+            source_asr_model_id: "reazonspeech_k2_v2".to_owned(),
             source_language: crate::config::AsrLanguage::Japanese,
             source_text: "こんにちは".to_string(),
             source_detected_language: Some("ja".to_string()),

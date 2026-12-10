@@ -1,0 +1,6 @@
+-keep class ai.onnxruntime.** { *; }
+-keep class com.parakeet_inc.parapper.MicrophonePermissionPlugin { *; }
+-keep class com.parakeet_inc.parapper.CaptionScannerPlugin { *; }
+-keep class com.parakeet_inc.parapper.CaptionScanArgs { *; }
+-keep class com.parakeet_inc.parapper.RecognitionServiceArgs { *; }
+-keep class com.parakeet_inc.parapper.RecognitionPreviewArgs { *; }

@@ -62,7 +62,7 @@ impl RecognitionSession {
             .filter(|pending| pending.turn_id() == turn_id)
             .map(|pending| pending.queued_at)
             .or_else(|| self.pending.turn_check.map(|pending| pending.queued_at))
-            .unwrap_or_else(std::time::Instant::now);
+            .unwrap_or_else(web_time::Instant::now);
         self.dispatch_rerecognition_for_turn_if_idle_since(turn_id, purpose, queued_at)
     }
 
@@ -70,7 +70,7 @@ impl RecognitionSession {
         &mut self,
         turn_id: u64,
         purpose: RerecognitionPurpose,
-        queued_at: std::time::Instant,
+        queued_at: web_time::Instant,
     ) -> bool {
         if self.requests.in_flight_request.is_some() {
             return false;
@@ -98,7 +98,7 @@ impl RecognitionSession {
         };
         let route = configured_split_route(&self.config, AsrTaskKind::Rerecognition)
             .unwrap_or_else(|| {
-                if draft_route.model.is_interim_only() {
+                if draft_route.model().is_interim_only() {
                     RecognitionRoute::from_model(self.config.asr.model)
                 } else {
                     draft_route
@@ -306,7 +306,7 @@ impl RecognitionSession {
         segment.queued_at = self
             .pending
             .turn_check
-            .map_or_else(std::time::Instant::now, |pending| pending.queued_at);
+            .map_or_else(web_time::Instant::now, |pending| pending.queued_at);
         self.dispatch_next_asr_request_if_idle();
         self.requests.in_flight_request.is_some()
     }
@@ -590,7 +590,7 @@ impl RecognitionSession {
             let interim_only = self.turn_store.turns[&turn_id]
                 .draft()
                 .route
-                .is_some_and(|route| route.model.is_interim_only());
+                .is_some_and(|route| route.model().is_interim_only());
             if interim_only || (turn_id == action.turn_id() && action.needs_asr) {
                 if self.requests.in_flight_request.is_some() {
                     return false;

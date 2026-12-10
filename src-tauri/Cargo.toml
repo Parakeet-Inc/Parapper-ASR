@@ -1,6 +1,6 @@
 [package]
 name = "parapper"
-version = "0.5.1"
+version = "0.6.0"
 description = "YukariNet and Yukari Connect NEO ASR bridge"
 authors = ["Parakeet"]
 license = "MIT"
@@ -47,7 +47,6 @@ chrono = { workspace = true }
 cpal = "0.17.3"
 dasp_sample = "0.11.0"
 log = { workspace = true }
-ort = { version = "=2.0.0-rc.12", features = ["load-dynamic"] }
 reqwest = { workspace = true }
 rubato = "1.0.1"
 serde = { workspace = true }
@@ -68,7 +67,32 @@ tungstenite = "0.29.0"
 hound = "3.5.1"
 tauri = { workspace = true, features = ["test"] }
 
-[target.'cfg(not(target_os = "macos"))'.dependencies]
+[target.'cfg(not(target_os = "android"))'.dependencies]
+ort = { version = "=2.0.0-rc.12", features = ["load-dynamic"] }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+bytes = "1"
+h3 = { package = "trev-h3", version = "0.2.0" }
+h3-quinn = { package = "trev-h3-quinn", version = "0.2.0", features = ["datagram"] }
+h3-webtransport = { package = "trev-h3-webtransport", version = "0.2.0" }
+http = "1"
+qrcode = { version = "0.14.1", default-features = false }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+time = "0.3"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dev-dependencies]
+wtransport = "0.7.2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21.1"
+ndk = { version = "0.9.0", features = ["audio"] }
+ndk-context = "0.1.1"
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "tracing", "load-dynamic", "api-24"] }
+wtransport = { version = "0.7.2", default-features = false, features = ["ring"] }
+
+[target.'cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))'.dependencies]
 mdns-sd = "0.19.0"
 
 # System Audio Recording (kTCCServiceAudioCapture) permission for CoreAudio

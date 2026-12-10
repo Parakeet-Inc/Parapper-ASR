@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Parapper",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "identifier": "com.parakeet-inc.parapper",
   "build": {
     "frontendDist": "../dist",
@@ -36,9 +36,12 @@
     ],
     "targets": "all",
     "resources": {
+      "../crates/parapper-models/proto/LICENSE": "licenses/onnx-schema/LICENSE",
       "resources/hotword-reading/NOTICE.md": "licenses/hotword-reading/NOTICE.md",
       "../public/licenses/hotword-reading/LICENSE-APACHE-2.0.txt": "licenses/hotword-reading/LICENSE-APACHE-2.0.txt",
       "../public/licenses/THIRD_PARTY_NOTICES.md": "licenses/THIRD_PARTY_NOTICES.md",
+      "../public/licenses/asr/MIT-ModernBERT-Ja-70M.txt": "licenses/asr/MIT-ModernBERT-Ja-70M.txt",
+      "../public/licenses/asr/OpenMDW-1.1.txt": "licenses/asr/OpenMDW-1.1.txt",
       "resources/morph/NOTICE": "licenses/morph/NOTICE",
       "resources/morph/BSD": "licenses/morph/BSD",
       "resources/morph/AUTHORS": "licenses/morph/AUTHORS"

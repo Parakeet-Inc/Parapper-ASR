@@ -14,5 +14,5 @@ catalogs:
     '@tauri-apps/api': '^2.9.0'
     '@tauri-apps/cli': '^2.9.1'
     '@tauri-apps/plugin-log': '^2.7.1'
-    '@vitejs/plugin-react': '^4.0.0'
-    vite: '^4.3.2'
+    '@vitejs/plugin-react': '^4.7.0'
+    vite: '^6.4.6'

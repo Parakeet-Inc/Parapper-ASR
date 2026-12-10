@@ -12,10 +12,11 @@ use std::{
 };
 
 use parapper_models::asr::{
-    AsrEngine, AsrLanguage, AsrModel, AsrPrecision, AsrSpeechRangeSamples, AsrStreamConfig,
-    AsrTranscript, StreamingSessionId,
+    AsrEngine, AsrLanguage, AsrModel, AsrModelConfig, AsrPrecision, AsrSpeechRangeSamples,
+    AsrStreamConfig, AsrTranscript, StreamingSessionId,
     backend::{
-        REAZON_STATIC_EMBEDDING_DIR_NAME, REAZON_STATIC_EMBEDDING_REQUIRED_FILES,
+        AsrDecodingStrategy, REAZON_STATIC_EMBEDDING_DIR_NAME,
+        REAZON_STATIC_EMBEDDING_REQUIRED_FILES, build_engine_with_decoding,
         direct_ort::NvidiaCtcOrtAsrEngine,
         direct_tdt::{NvidiaTdtOrtAsrEngine, TdtDecodingStrategy},
         nemotron_ort::NemotronOrtAsrEngine,
@@ -361,6 +362,42 @@ fn direct_ort_ctc_matches_the_pinned_nvidia_text_and_timestamp_contract() {
 }
 
 #[test]
+#[ignore = "requires PARAPPER_KANARIA_DIR and Nemotron archive test audio"]
+fn kanaria_fast_and_accuracy_decode_real_japanese_audio_without_reranking() {
+    let directory =
+        PathBuf::from(std::env::var_os("PARAPPER_KANARIA_DIR").expect("set PARAPPER_KANARIA_DIR"));
+    let wave = japanese_wave();
+    for strategy in [
+        AsrDecodingStrategy::Greedy,
+        AsrDecodingStrategy::ReazonModifiedBeam { beam_size: 4 },
+    ] {
+        let mut engine = build_engine_with_decoding(
+            &directory,
+            AsrModelConfig::with_default_params(AsrModel::KanariaJaLocal),
+            AsrPrecision::Int8Float32,
+            2,
+            strategy,
+        )
+        .expect("load the local Kanaria RNN-T bundle");
+        let first = engine
+            .recognize(&wave)
+            .expect("decode the Japanese fixture");
+        assert!(first.text.contains("弁当"), "{strategy:?}: {}", first.text);
+        assert!(
+            first.text.contains("パンを買う"),
+            "{strategy:?}: {}",
+            first.text
+        );
+        assert!(first.tokens.iter().any(|token| token.start_sec.is_some()));
+
+        engine
+            .recognize(&[0.0; 3_200])
+            .expect("decode a short second input");
+        assert_eq!(engine.recognize(&wave).unwrap(), first, "{strategy:?}");
+    }
+}
+
+#[test]
 #[ignore = "requires downloaded ReazonSpeech and Nemotron archive test audio"]
 fn direct_ort_reazonspeech_matches_the_pinned_icefall_onnx_contract() {
     let model = AsrModel::ReazonSpeechK2V2;
@@ -530,28 +567,28 @@ fn direct_ort_nemotron_streaming_emits_deltas_finishes_and_resets_a_real_session
     for (index, model, directory, audio_name, fixture_name) in [
         (
             0,
-            AsrModel::NemotronSpeechStreamingEn0_6B160MsInt8,
+            AsrModelConfig::nemotron(AsrModel::NemotronSpeechStreamingEn0_6BInt8, 160).unwrap(),
             "sherpa-onnx-nemotron-speech-streaming-en-0.6b-160ms-int8-2026-04-25",
             "0.wav",
             "nemotron-en-160-int8-streaming.json",
         ),
         (
             1,
-            AsrModel::NemotronSpeechStreamingEn0_6B560MsInt8,
+            AsrModelConfig::nemotron(AsrModel::NemotronSpeechStreamingEn0_6BInt8, 560).unwrap(),
             "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25",
             "0.wav",
             "nemotron-en-560-int8-streaming.json",
         ),
         (
             2,
-            AsrModel::Nemotron3_5AsrStreaming0_6B160MsInt8,
+            AsrModelConfig::nemotron(AsrModel::Nemotron3_5AsrStreaming0_6BInt8, 160).unwrap(),
             "sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-160ms-int8-2026-06-11",
             "ja.wav",
             "nemotron-3.5-160-int8-streaming.json",
         ),
         (
             3,
-            AsrModel::Nemotron3_5AsrStreaming0_6B560MsInt8,
+            AsrModelConfig::nemotron(AsrModel::Nemotron3_5AsrStreaming0_6BInt8, 560).unwrap(),
             "sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11",
             "ja.wav",
             "nemotron-3.5-560-int8-streaming.json",
@@ -571,7 +608,9 @@ fn direct_ort_nemotron_streaming_emits_deltas_finishes_and_resets_a_real_session
         let fixture: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(fixture_path).unwrap()).unwrap();
         let provider_text = |text: &str| {
-            if model == AsrModel::Nemotron3_5AsrStreaming0_6B160MsInt8 {
+            if model
+                == AsrModelConfig::nemotron(AsrModel::Nemotron3_5AsrStreaming0_6BInt8, 160).unwrap()
+            {
                 // Official and bundled ORT 1.24.4 builds disagree at one
                 // near-tied logit. The bundled production build emits the
                 // acoustically correct 制; the official Python wheel emits 性.
@@ -602,7 +641,9 @@ fn direct_ort_nemotron_streaming_emits_deltas_finishes_and_resets_a_real_session
             .iter()
             .map(|value| value.as_u64().unwrap() as f32 * 0.08)
             .collect::<Vec<_>>();
-        if model == AsrModel::Nemotron3_5AsrStreaming0_6B560MsInt8 {
+        if model
+            == AsrModelConfig::nemotron(AsrModel::Nemotron3_5AsrStreaming0_6BInt8, 560).unwrap()
+        {
             // A second provider-build tie changes 買 by one frame only.
             expected_timestamps[32] = 5.92;
         }
@@ -619,60 +660,28 @@ fn direct_ort_nemotron_streaming_emits_deltas_finishes_and_resets_a_real_session
 }
 
 #[test]
-#[ignore = "requires the latest downloaded 560ms Nemotron archives"]
+#[ignore = "requires the downloaded official and Japanese Nemotron bundles"]
 fn one_base_archive_runs_every_nemotron_latency_and_cache_shape() {
-    for (index, model, directory) in [
+    let bundles = [
         (
-            0,
-            AsrModel::NemotronSpeechStreamingEn0_6B80MsInt8,
+            AsrModel::NemotronSpeechStreamingEn0_6BInt8,
             "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25",
         ),
         (
-            1,
-            AsrModel::NemotronSpeechStreamingEn0_6B160MsInt8,
-            "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25",
-        ),
-        (
-            2,
-            AsrModel::NemotronSpeechStreamingEn0_6B320MsInt8,
-            "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25",
-        ),
-        (
-            3,
-            AsrModel::NemotronSpeechStreamingEn0_6B560MsInt8,
-            "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25",
-        ),
-        (
-            4,
-            AsrModel::NemotronSpeechStreamingEn0_6B1120MsInt8,
-            "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25",
-        ),
-        (
-            5,
-            AsrModel::Nemotron3_5AsrStreaming0_6B80MsInt8,
+            AsrModel::Nemotron3_5AsrStreaming0_6BInt8,
             "sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11",
         ),
-        (
-            6,
-            AsrModel::Nemotron3_5AsrStreaming0_6B160MsInt8,
-            "sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11",
-        ),
-        (
-            7,
-            AsrModel::Nemotron3_5AsrStreaming0_6B320MsInt8,
-            "sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11",
-        ),
-        (
-            8,
-            AsrModel::Nemotron3_5AsrStreaming0_6B560MsInt8,
-            "sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11",
-        ),
-        (
-            9,
-            AsrModel::Nemotron3_5AsrStreaming0_6B1120MsInt8,
-            "sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11",
-        ),
-    ] {
+        (AsrModel::NemotronJaLocal, "nemotron-ja-160ms"),
+    ];
+    let cases = bundles.into_iter().flat_map(|(model, directory)| {
+        [80, 160, 320, 560, 1120].map(|ms| {
+            (
+                AsrModelConfig::nemotron(model, ms).expect("supported test latency"),
+                directory,
+            )
+        })
+    });
+    for (index, (model, directory)) in (0_u64..).zip(cases) {
         let model_dir = models_root().join(directory);
         let mut engine = NemotronOrtAsrEngine::new(&model_dir, model, AsrPrecision::Int8, 2)
             .unwrap_or_else(|error| panic!("{model:?} contract must load: {error:#}"));
@@ -705,14 +714,14 @@ fn patched_560ms_archive_matches_the_official_160ms_graph() {
     for (index, model, official_directory, base_directory, audio_name) in [
         (
             0,
-            AsrModel::NemotronSpeechStreamingEn0_6B160MsInt8,
+            AsrModelConfig::nemotron(AsrModel::NemotronSpeechStreamingEn0_6BInt8, 160).unwrap(),
             "sherpa-onnx-nemotron-speech-streaming-en-0.6b-160ms-int8-2026-04-25",
             "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25",
             "0.wav",
         ),
         (
             1,
-            AsrModel::Nemotron3_5AsrStreaming0_6B160MsInt8,
+            AsrModelConfig::nemotron(AsrModel::Nemotron3_5AsrStreaming0_6BInt8, 160).unwrap(),
             "sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-160ms-int8-2026-06-11",
             "sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11",
             "ar.wav",

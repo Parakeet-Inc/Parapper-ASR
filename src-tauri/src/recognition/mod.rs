@@ -32,6 +32,8 @@ pub(crate) use output_sink::{
     CompositeTurnOutputSink, DeliveryTurnOutputSink, TurnOutputSink, WebSocketTurnOutputSink,
 };
 pub(crate) use session::RecognitionSession;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) use session::take_next_turn_session_id;
 pub(crate) use streaming::{
     NetworkOutputMode, StreamingRecognitionServer, StreamingRecognitionServerConfig,
 };
@@ -41,10 +43,7 @@ pub(crate) use turn_adapter::{
 };
 
 #[cfg(test)]
-pub(in crate::recognition) use parapper_stt_engine::{
-    SegmentCloseReason, runtime::PendingTurnCheck, transcription::planner::PendingAsrSegment,
-    turn::RerecognitionPurpose,
-};
+pub(in crate::recognition) use parapper_stt_engine::SegmentCloseReason;
 
 #[cfg(test)]
 mod tests;

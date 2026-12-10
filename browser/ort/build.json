@@ -1,0 +1,12 @@
+{
+  "version": "1.27.0",
+  "source": {
+    "archive": "onnxruntime_1.27.0+dfsg.orig.tar.xz",
+    "sha256": "c0a0a2638ae85e1cdb29f30d0d970dbb6c10120493d474242d385dfc7bcb5b6d"
+  },
+  "emscripten": "4.0.23",
+  "sha256": {
+    "ort-wasm-relaxedsimd-threaded.mjs": "bad612a36c23dbdfa70218b03fa84fe8994738c94929ef5fd8505a60a5d3355d",
+    "ort-wasm-relaxedsimd-threaded.wasm": "4d7b768d8f6a55c1ce3410169ebf562731dc4baa52b228f834d61cf24dd0148f"
+  }
+}

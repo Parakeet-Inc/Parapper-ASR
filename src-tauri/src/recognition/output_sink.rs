@@ -276,6 +276,7 @@ mod tests {
             phrase: vec![0.5, -0.5].into(),
             text: text.to_string(),
             source_asr_model: AsrModel::ReazonSpeechK2V2,
+            source_asr_latency_ms: None,
             source_language: AsrLanguage::Japanese,
             detected_language: None,
             meta: RecognizedTextMeta::replace_turn(
@@ -437,7 +438,7 @@ mod tests {
                     "en",
                     "こんにちは。",
                     AsrModel::NemoParakeetTdtCtc0_6BJa35000Int8,
-                    AsrModel::Nemotron3_5AsrStreaming0_6B560MsInt8,
+                    AsrModel::Nemotron3_5AsrStreaming0_6BInt8,
                 ),
                 (
                     94,
@@ -445,7 +446,7 @@ mod tests {
                     "ja",
                     "Hello.",
                     AsrModel::NemoParakeetTdt0_6BV2Int8,
-                    AsrModel::NemotronSpeechStreamingEn0_6B320MsInt8,
+                    AsrModel::NemotronSpeechStreamingEn0_6BInt8,
                 ),
             ] {
                 let server =
@@ -503,15 +504,17 @@ mod tests {
                 config.segmentation.segment_start_speech_ms = 64;
                 config.asr.model = model;
                 config.asr.language = model.language();
-                config.asr.interim_model = Some(interim_model);
+                config.asr.interim_model = Some(
+                    parapper_models::asr::AsrModelConfig::with_default_params(interim_model),
+                );
                 config.translation.enabled = true;
                 config.translation.send_timing = crate::config::NeoSendTiming::Final;
                 config.translation.ync_plugin_port = server.port();
                 config.translation.mappings = serde_json::from_value(serde_json::json!([
-            {"id":"en", "source_asr_model":null, "backend":"ync", "source_lang":source_lang, "target_lang":target_lang}
+            {"id":"en", "input_source":{"kind":"all"}, "backend":"ync", "source_lang":source_lang, "target_lang":target_lang}
         ])).unwrap();
                 config.speech.mappings = serde_json::from_value(serde_json::json!([
-            {"id":"tts", "source_kind":"translation", "target_lang":target_lang, "backend":"ync", "talker":"voice", "volume":0.0}
+            {"id":"tts", "source_kind":"translation", "input_source":{"kind":"all"}, "target_lang":target_lang, "backend":"ync", "talker":"voice", "volume":0.0}
         ])).unwrap();
                 let (ws_sender, websocket) = mpsc::channel();
                 let sink = CompositeTurnOutputSink::new(vec![
@@ -746,7 +749,11 @@ mod tests {
 
     #[cfg(not(target_os = "macos"))]
     #[test]
-    fn both_stt_profiles_translate_and_speak_consecutive_turns_after_shared_rules_are_added() {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keeps migration, live routing, and speech rule reordering in one session"
+    )]
+    fn live_translation_and_speech_rules_scope_consecutive_results_by_source_and_language() {
         use crate::connect::test_support::{MockHttpServer, json_response};
         use crate::recognition::events::TranslationTextEvent;
         let server = MockHttpServer::start_until_idle(Duration::from_secs(1), |request, _| {
@@ -772,7 +779,7 @@ mod tests {
         config.translation.enabled = true;
         config.translation.send_timing = crate::config::NeoSendTiming::Final;
         config.translation.ync_plugin_port = server.port();
-        config.stt_profiles = ["first", "second"]
+        config.stt_profiles = ["stt-profile-1", "legacy-single-source"]
             .into_iter()
             .map(|id| shared_output_profile(id, &config))
             .collect();
@@ -784,7 +791,7 @@ mod tests {
             http_profile_ids: Vec::new(),
             neo_text_enabled: false,
         }];
-        let mut sinks = ["first", "second"].map(|id| {
+        let mut sinks = ["stt-profile-1", "legacy-single-source"].map(|id| {
             DeliveryTurnOutputSink::new_for_stt_profile(handle.clone(), &config, id).unwrap()
         });
         // Start with old route snapshots, then add rules in the common settings.
@@ -792,21 +799,65 @@ mod tests {
             {"id":"shared-translation", "source_asr_model":null, "backend":"ync", "source_lang":"ja", "target_lang":"en"}
         ])).unwrap();
         config.speech.mappings = serde_json::from_value(serde_json::json!([
-            {"id":"shared-tts", "source_kind":"translation", "target_lang":"en", "backend":"ync", "talker":"voice", "volume":0.0}
+            {"id":"shared-tts", "source_kind":"recognition", "source_asr_model":"reazonspeech_k2_v2", "backend":"ync", "talker":"voice", "volume":0.0}
         ])).unwrap();
+        for (source_id, sink) in ["stt-profile-1", "legacy-single-source"]
+            .into_iter()
+            .zip(&mut sinks)
+        {
+            sink.update_config(&config);
+            let mut output =
+                recognized_output(&format!("{source_id}-legacy"), "旧設定では送信しない。");
+            output.meta.source.identity = parapper_stt_engine::SourceIdentitySnapshot::new(
+                source_id.into(),
+                source_id.to_owned(),
+                "capture".to_owned(),
+                Some(0),
+            );
+            output.meta.source.turn_id = 0;
+            sink.emit(output);
+        }
+        config.translation.mappings[0].input_source = crate::config::MappingInput::All;
+        config.speech.mappings[0].input_source = crate::config::MappingInput::All;
+        config.speech.mappings[0].source_kind = crate::config::SpeechSourceKind::Translation;
+        config.speech.mappings[0].target_lang = Some("en".to_owned());
         let mut expected_requests = Vec::new();
         let mut expected_sources = Vec::new();
-        for turn in 1..=2 {
-            for (index, sink) in sinks.iter_mut().enumerate() {
-                let source_id = ["first", "second"][index];
+        for turn in 1..=6 {
+            if turn == 3 {
+                config.translation.mappings = serde_json::from_value(serde_json::json!([
+                    {"id":"first-ja", "input_source":{"kind":"profile","id":"stt-profile-1"}, "backend":"ync", "source_lang":"ja", "target_lang":"en"},
+                    {"id":"second-en", "input_source":{"kind":"profile","id":"legacy-single-source"}, "backend":"ync", "source_lang":"en", "target_lang":"ja"}
+                ])).unwrap();
+                config.speech.mappings = serde_json::from_value(serde_json::json!([
+                    {"id":"first-direct", "input_source":{"kind":"profile","id":"stt-profile-1"}, "source_kind":"recognition", "source_lang":"ja", "backend":"ync", "talker":"original", "volume":0.0},
+                    {"id":"second-translated", "input_source":{"kind":"profile","id":"legacy-single-source"}, "source_kind":"translation", "target_lang":"ja", "backend":"ync", "talker":"localized", "volume":0.0},
+                    {"id":"first-direct-alt", "input_source":{"kind":"profile","id":"stt-profile-1"}, "source_kind":"recognition", "source_lang":"ja", "backend":"ync", "talker":"alternate original", "volume":0.0},
+                    {"id":"second-translated-alt", "input_source":{"kind":"profile","id":"legacy-single-source"}, "source_kind":"translation", "target_lang":"ja", "backend":"ync", "talker":"alternate localized", "volume":0.0}
+                ])).unwrap();
+            }
+            if turn == 5 {
+                config.speech.mappings.swap(0, 2);
+                config.speech.mappings.swap(1, 3);
+            }
+            let (language, text) = if matches!(turn, 4 | 6) {
+                ("en", "How are you?")
+            } else {
+                ("ja", "こんにちは。")
+            };
+            for (source_id, sink) in ["stt-profile-1", "legacy-single-source"]
+                .into_iter()
+                .zip(&mut sinks)
+            {
                 sink.update_config(&config);
                 let id = format!("{source_id}-{turn}");
-                let mut output = recognized_output(&id, "こんにちは。");
+                let mut output = recognized_output(&id, text);
+                output.detected_language = Some(language.to_owned());
                 output.meta.source.identity = parapper_stt_engine::SourceIdentitySnapshot::new(
                     source_id.into(),
                     source_id.to_owned(),
                     "capture".to_owned(),
-                    Some(u16::try_from(index).unwrap()),
+                    Some(0),
                 );
                 output.meta.source.turn_id = turn;
                 // Producer output boundary: draft then confirmed text. ASR and
@@ -815,9 +866,34 @@ mod tests {
                 sink.emit(output.clone());
                 output.meta.is_final = true;
                 sink.emit(output.clone());
+                let (target, speech_id, voice, speech_text) = match (turn, source_id) {
+                    (1 | 2, _) => ("en", format!("speech-{id}|en-shared-tts"), "voice", "hello"),
+                    (3, "stt-profile-1") => {
+                        ("en", format!("speech-{id}-first-direct"), "original", text)
+                    }
+                    (4, "legacy-single-source") => (
+                        "ja",
+                        format!("speech-{id}|ja-second-translated"),
+                        "localized",
+                        "hello",
+                    ),
+                    (5, "stt-profile-1") => (
+                        "en",
+                        format!("speech-{id}-first-direct-alt"),
+                        "alternate original",
+                        text,
+                    ),
+                    (6, "legacy-single-source") => (
+                        "ja",
+                        format!("speech-{id}|ja-second-translated-alt"),
+                        "alternate localized",
+                        "hello",
+                    ),
+                    _ => continue,
+                };
                 expected_sources.push(output.meta.source.clone());
-                expected_requests.push(serde_json::json!({"operation":"translate", "params":[{"id":id, "lang":"en", "text":"こんにちは。"}]}));
-                expected_requests.push(serde_json::json!({"operation":"speech", "params":[{"id":format!("speech-{id}|en-shared-tts"), "talker":"voice", "text":"hello", "volume":1.0}]}));
+                expected_requests.push(serde_json::json!({"operation":"translate", "params":[{"id":id, "lang":target, "text":text}]}));
+                expected_requests.push(serde_json::json!({"operation":"speech", "params":[{"id":speech_id, "talker":voice, "text":speech_text, "volume":1.0}]}));
             }
         }
         let mut actual_sources = Vec::new();
@@ -862,11 +938,12 @@ mod tests {
             developer_http_enabled: false,
             display_color: crate::config::SttProfileDisplayColor::Green,
             input: crate::config::SttProfileInputConfig {
+                kind: crate::config::SttProfileInputKind::DesktopAudio,
                 device_host: None,
                 device_id: None,
                 device_name: None,
                 channel_index: 0,
-                volume_percent: 100,
+                volume_db: 0.0,
                 muted: false,
             },
             noise_cancellation: config.noise_cancellation.clone(),

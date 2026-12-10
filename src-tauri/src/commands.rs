@@ -1,5 +1,9 @@
-use std::{fs, process::Command};
+use std::fs;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use std::process::Command;
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use tauri::Manager;
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_dialog::DialogExt;
 
@@ -15,11 +19,12 @@ use crate::{
     },
     error_event::{ErrorSeverity, ParapperErrorPayload, ParapperErrorType, parapper_error_payload},
     hotword_reading,
+    lan_captions::error::LanCaptionError,
     model::{
         ModelStatus, ensure_local_translation_model_downloaded, ensure_models_downloaded,
         local_translation_model_is_installed,
     },
-    recognition::RecognitionStatus,
+    recognition::{RecognitionStartError, RecognitionStatus},
     state::{AppState, TranslationHttpListenerStatus},
 };
 
@@ -34,6 +39,139 @@ pub fn suggest_hotword_readings(surface: String) -> CommandResult<Vec<String>> {
 }
 
 type CommandResult<T> = Result<T, ParapperErrorPayload>;
+
+#[tauri::command]
+pub async fn start_lan_caption_receiver(
+    handle: AppHandle,
+    profile_id: String,
+    bind_ip: String,
+    browser_url: Option<String>,
+) -> Result<serde_json::Value, LanCaptionError> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let slot = handle.state::<crate::lan_captions::ReceiverSlot>();
+        let offer = slot
+            .start(profile_id, &bind_ip, browser_url.as_deref(), handle.clone())
+            .await
+            .map_err(|error| {
+                LanCaptionError::from_error(&error, LanCaptionError::ReceiverStartFailed)
+            })?;
+        serde_json::to_value(offer).map_err(|_| LanCaptionError::ReceiverStartFailed)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (handle, profile_id, bind_ip, browser_url);
+        Err(LanCaptionError::ReceiverNotAvailable)
+    }
+}
+
+#[tauri::command]
+pub async fn stop_lan_caption_receiver(handle: AppHandle, profile_id: String) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        handle
+            .state::<crate::lan_captions::ReceiverSlot>()
+            .stop(&profile_id, &handle)
+            .await;
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = (handle, profile_id);
+}
+
+#[tauri::command]
+pub async fn lan_caption_receiver_status(
+    handle: AppHandle,
+    profile_id: String,
+) -> Result<serde_json::Value, LanCaptionError> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let status = handle
+            .state::<crate::lan_captions::ReceiverSlot>()
+            .status(profile_id)
+            .await;
+        serde_json::to_value(status).map_err(|_| LanCaptionError::StatusFailed)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (handle, profile_id);
+        Err(LanCaptionError::ReceiverNotAvailable)
+    }
+}
+
+#[tauri::command]
+pub async fn scan_lan_caption_offer(
+    handle: AppHandle,
+    name: String,
+    color: crate::config::SttProfileDisplayColor,
+    scanner_prompt: String,
+) -> Result<bool, LanCaptionError> {
+    #[cfg(target_os = "android")]
+    {
+        let profile = crate::lan_captions::protocol::ChildProfile {
+            name,
+            color: Some(color),
+        };
+        crate::lan_captions::sender::android::scan_and_connect(&handle, profile, &scanner_prompt)
+            .await
+            .map_err(|error| LanCaptionError::from_error(&error, LanCaptionError::ConnectFailed))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (handle, name, color, scanner_prompt);
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects an owned AppHandle"
+)]
+pub fn lan_caption_sender_connected(handle: AppHandle) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        use tauri::Manager;
+        handle
+            .state::<crate::lan_captions::sender::android::SenderSlot>()
+            .connected()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = handle;
+        false
+    }
+}
+
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects an owned AppHandle"
+)]
+pub fn disconnect_lan_caption_sender(handle: AppHandle) {
+    #[cfg(target_os = "android")]
+    crate::lan_captions::sender::android::disconnect(&handle);
+    #[cfg(not(target_os = "android"))]
+    let _ = handle;
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects an owned AppHandle"
+)]
+pub fn update_lan_caption_profile(
+    handle: AppHandle,
+    name: String,
+    color: crate::config::SttProfileDisplayColor,
+) -> Result<bool, LanCaptionError> {
+    let profile = crate::lan_captions::protocol::ChildProfile {
+        name,
+        color: Some(color),
+    };
+    crate::lan_captions::sender::android::update_profile(&handle, profile)
+        .map_err(|error| LanCaptionError::from_error(&error, LanCaptionError::ProfileUpdateFailed))
+}
 
 fn command_error(error_type: ParapperErrorType, detail: String) -> ParapperErrorPayload {
     parapper_error_payload(error_type, ErrorSeverity::Fatal, detail)
@@ -75,9 +213,20 @@ fn open_url_with_platform(url: &str) -> std::io::Result<std::process::Child> {
     Command::new("open").arg(url).spawn()
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(
+    unix,
+    not(any(target_os = "macos", target_os = "android", target_os = "ios"))
+))]
 fn open_url_with_platform(url: &str) -> std::io::Result<std::process::Child> {
     Command::new("xdg-open").arg(url).spawn()
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn open_url_with_platform(_url: &str) -> std::io::Result<std::process::Child> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "External URL launch is unavailable on mobile",
+    ))
 }
 
 #[tauri::command]
@@ -87,21 +236,30 @@ pub async fn get_config(state: State<'_, AppState>) -> CommandResult<ParapperCon
 
 #[tauri::command]
 pub async fn save_config(
+    handle: AppHandle,
     state: State<'_, AppState>,
     config: ParapperConfig,
 ) -> CommandResult<ParapperConfig> {
-    state
+    let config = state
         .set_config(config)
         .await
-        .map_err(|err| command_error(ParapperErrorType::Config, err.to_string()))
+        .map_err(|err| command_error(ParapperErrorType::Config, err.to_string()))?;
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    handle
+        .state::<crate::lan_captions::ReceiverSlot>()
+        .prune_profiles(&handle)
+        .await;
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = handle;
+    Ok(config)
 }
 
 #[tauri::command]
-pub async fn reset_config(state: State<'_, AppState>) -> CommandResult<ParapperConfig> {
-    state
-        .set_config(ParapperConfig::default())
-        .await
-        .map_err(|err| command_error(ParapperErrorType::Config, err.to_string()))
+pub async fn reset_config(
+    handle: AppHandle,
+    state: State<'_, AppState>,
+) -> CommandResult<ParapperConfig> {
+    save_config(handle, state, ParapperConfig::default()).await
 }
 
 // 以下 3 つは sync コマンドで `State<'_, AppState>` を値で受け取るため、
@@ -215,6 +373,7 @@ pub fn check_vrchat_oscquery_available(vrc_osc_micmute: bool) -> bool {
 
 #[tauri::command]
 pub async fn fetch_neo_voice_list(port: u16) -> CommandResult<Vec<String>> {
+    ensure_neo_commands_supported()?;
     tauri::async_runtime::spawn_blocking(move || {
         let mut client = YncPluginClient::for_command(port)
             .map_err(|err| command_error(ParapperErrorType::NeoHttp, err.to_string()))?;
@@ -228,6 +387,7 @@ pub async fn fetch_neo_voice_list(port: u16) -> CommandResult<Vec<String>> {
 
 #[tauri::command]
 pub async fn neo_speech_stop(port: u16) -> CommandResult<()> {
+    ensure_neo_commands_supported()?;
     tauri::async_runtime::spawn_blocking(move || {
         let mut client = YncPluginClient::for_speech(port)
             .map_err(|err| command_error(ParapperErrorType::NeoHttp, err.to_string()))?;
@@ -241,6 +401,7 @@ pub async fn neo_speech_stop(port: u16) -> CommandResult<()> {
 
 #[tauri::command]
 pub async fn neo_speech_test(port: u16, talker: String, text: String) -> CommandResult<()> {
+    ensure_neo_commands_supported()?;
     tauri::async_runtime::spawn_blocking(move || {
         let mut client = YncPluginClient::for_command(port)
             .map_err(|err| command_error(ParapperErrorType::NeoHttp, err.to_string()))?;
@@ -262,6 +423,16 @@ pub async fn neo_speech_test(port: u16, talker: String, text: String) -> Command
     })
     .await
     .map_err(|err| command_error(ParapperErrorType::NeoHttp, err.to_string()))?
+}
+
+fn ensure_neo_commands_supported() -> CommandResult<()> {
+    if cfg!(target_os = "android") {
+        return Err(command_error(
+            ParapperErrorType::NeoHttp,
+            "Yukari Connect integration is unavailable on Android".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -421,26 +592,34 @@ pub async fn start_recognition(
     handle: AppHandle,
     state: State<'_, AppState>,
 ) -> CommandResult<RecognitionStatus> {
+    #[cfg(target_os = "android")]
+    let status = crate::android_microphone::start_recognition(&handle, &state).await?;
+    #[cfg(not(target_os = "android"))]
     let status = state
         .start_audio_input(handle.clone())
         .await
-        .map_err(|err| {
-            let detail = err.to_string();
-            let error_type = match &err {
-                crate::recognition::RecognitionStartError::Asr(_) => ParapperErrorType::Asr,
-                crate::recognition::RecognitionStartError::Busy => {
-                    ParapperErrorType::RecognitionBusy
-                }
-                crate::recognition::RecognitionStartError::AudioInput(_) => {
-                    ParapperErrorType::AudioInput
-                }
-            };
-            command_error(error_type, detail)
-        })?;
+        .map_err(|error| recognition_start_error(&error))?;
     handle
         .emit("parapper://status", status)
         .map_err(|err| command_error(ParapperErrorType::Unknown, err.to_string()))?;
     Ok(status)
+}
+
+pub(crate) fn recognition_start_error(error: &RecognitionStartError) -> ParapperErrorPayload {
+    let error_type = match error {
+        RecognitionStartError::Asr(_) => ParapperErrorType::Asr,
+        RecognitionStartError::Busy => ParapperErrorType::RecognitionBusy,
+        RecognitionStartError::AudioInput(_) => ParapperErrorType::AudioInput,
+    };
+    command_error(error_type, error.to_string())
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
+pub async fn open_microphone_permission_settings(handle: AppHandle) -> CommandResult<()> {
+    crate::android_microphone::open_settings(&handle)
+        .await
+        .map_err(|err| command_error(ParapperErrorType::AudioInput, err.to_string()))
 }
 
 #[tauri::command]
@@ -448,20 +627,19 @@ pub async fn stop_recognition(
     handle: AppHandle,
     state: State<'_, AppState>,
 ) -> CommandResult<RecognitionStatus> {
-    if matches!(
-        state.get_recognition_status().await,
-        RecognitionStatus::WaitingForClient | RecognitionStatus::Listening
-    ) {
-        let draining = state
-            .set_recognition_status(RecognitionStatus::Draining)
-            .await;
-        handle
-            .emit("parapper://status", draining)
-            .map_err(|err| command_error(ParapperErrorType::Unknown, err.to_string()))?;
-    }
-    let status = state.stop_audio_input().await;
+    #[cfg(target_os = "android")]
+    let status = crate::android_microphone::stop_recognition(&handle, &state).await;
+    #[cfg(not(target_os = "android"))]
+    let status = stop_recognition_input(&handle, &state).await;
     handle
         .emit("parapper://status", status)
         .map_err(|err| command_error(ParapperErrorType::Unknown, err.to_string()))?;
     Ok(status)
+}
+
+pub(crate) async fn stop_recognition_input(
+    handle: &AppHandle,
+    state: &AppState,
+) -> RecognitionStatus {
+    state.stop_audio_input(handle).await
 }

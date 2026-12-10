@@ -1,0 +1,117 @@
+name: Android APK
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: APK build profile
+        type: choice
+        options:
+          - debug
+          - release
+        default: debug
+
+permissions:
+  contents: read
+
+jobs:
+  android-apk:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false
+    name: Android arm64 APK
+    runs-on: ubuntu-24.04
+    env:
+      APK_PROFILE: ${{ inputs.profile || 'debug' }}
+      ANDROID_BUILD_TOOLS: 36.0.0
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      TARGET_TRIPLE: aarch64-linux-android
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.1.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.23.5
+          cache: pnpm
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Android SDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-36" "build-tools;$ANDROID_BUILD_TOOLS"
+
+      - name: Setup Rust
+        run: |
+          rust_version=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$rust_version" --profile minimal --target "$TARGET_TRIPLE"
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android-${{ env.TARGET_TRIPLE }}-${{ env.APK_PROFILE }}
+
+      - name: Install cargo-about
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-about@0.6.6
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Prepare Android project
+        run: |
+          pnpm tauri android init --ci
+          pwsh -NoProfile -File scripts/tauri-android.ps1 prepare
+
+      - name: Build APK
+        shell: bash
+        run: |
+          trap 'df -h "$GITHUB_WORKSPACE"' EXIT
+          args=(--ci --target aarch64 --apk true --aab false)
+          if [[ "$APK_PROFILE" == debug ]]; then
+            args+=(--debug)
+          fi
+          pnpm tauri android build "${args[@]}"
+
+      - name: Verify APK
+        id: apk
+        shell: bash
+        run: |
+          apk_dir=src-tauri/gen/android/app/build/outputs/apk/universal
+          build_tools="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS"
+          if [[ "$APK_PROFILE" == debug ]]; then
+            apk="$apk_dir/debug/app-universal-debug.apk"
+            "$build_tools/apksigner" verify "$apk"
+          else
+            apk="$apk_dir/release/app-universal-release-unsigned.apk"
+          fi
+          badging=$("$build_tools/aapt" dump badging "$apk")
+          min_sdk=$(node -p 'require("./src-tauri/tauri.android.conf.json").bundle.android.minSdkVersion')
+          grep -Fx "sdkVersion:'$min_sdk'" <<< "$badging"
+          grep -Fx "native-code: 'arm64-v8a'" <<< "$badging"
+          entries=$(unzip -Z1 "$apk")
+          grep -Fx 'lib/arm64-v8a/libapp_lib.so' <<< "$entries"
+          grep -Fx 'lib/arm64-v8a/libonnxruntime.so' <<< "$entries"
+          printf 'path=%s\n' "$apk" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: parapper-android-arm64-${{ env.APK_PROFILE }}-${{ github.sha }}
+          path: ${{ steps.apk.outputs.path }}
+          if-no-files-found: error

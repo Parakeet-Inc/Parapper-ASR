@@ -84,7 +84,7 @@ impl PlaybackManager {
                         Err(err) => PlaybackEvent::Failed {
                             request_id: request.request_id.clone(),
                             elapsed_millis: started_at.elapsed().as_millis(),
-                            error: err.to_string(),
+                            error: format!("{err:#}"),
                         },
                     };
                     (request.on_finished)(result);

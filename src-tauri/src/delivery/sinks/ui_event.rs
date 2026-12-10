@@ -63,10 +63,10 @@ pub(crate) fn emit_recognized_text_event(
             audio_seconds,
             elapsed_millis,
             audio_frames: output.phrase.len(),
-            debug_asr_audio_sample_rate: config.debug.asr_audio_playback.then_some(ASR_SAMPLE_RATE),
-            debug_asr_audio_samples: config
-                .debug
-                .asr_audio_playback
+            debug_asr_audio_sample_rate: (config.debug.asr_audio_playback
+                && !output.phrase.is_empty())
+            .then_some(ASR_SAMPLE_RATE),
+            debug_asr_audio_samples: (config.debug.asr_audio_playback && !output.phrase.is_empty())
                 .then(|| output.phrase.to_vec()),
         },
     );

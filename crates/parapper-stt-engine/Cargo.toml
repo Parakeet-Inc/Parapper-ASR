@@ -13,3 +13,4 @@ anyhow.workspace = true
 log.workspace = true
 parapper-models = { path = "../parapper-models", default-features = false }
 serde.workspace = true
+web-time = "=1.1.0"

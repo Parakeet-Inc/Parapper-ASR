@@ -1,5 +1,5 @@
 use anyhow::Result;
-use parapper_models::asr::{AsrEngine, backend::HotwordEntry};
+use parapper_models::asr::{AsrEngine, AsrModelConfig, backend::HotwordEntry};
 use parapper_stt_engine::AsrModelRegistry;
 use tauri::AppHandle;
 
@@ -14,14 +14,15 @@ pub(crate) fn load_asr_models(
 ) -> (AsrModelRegistry, Vec<String>) {
     let mut registry = AsrModelRegistry::default();
     let mut errors = Vec::new();
-    for model in config.required_asr_models() {
+    for model_config in config.required_asr_model_configs() {
+        let model = model_config.model;
         let load = (|| {
             let model_dir = asr_model_dir_for(handle, config, model)?;
             let precision = config.asr_precision_for(model);
             let hotwords = hotword_entries_for(config, model);
             build_asr_engine(
                 &model_dir,
-                model,
+                model_config,
                 precision,
                 config.effective_asr_num_threads(),
                 decoding_strategy_for(config, model),
@@ -30,7 +31,7 @@ pub(crate) fn load_asr_models(
         })();
         match load {
             Ok(engine) => {
-                if let Err(error) = registry.insert(model, engine) {
+                if let Err(error) = registry.insert(model_config, engine) {
                     errors.push(format!("Failed to register {model:?} ASR engine: {error}"));
                 }
             }
@@ -43,7 +44,7 @@ pub(crate) fn load_asr_models(
 #[cfg(any(not(test), feature = "real-asr-tests"))]
 fn build_asr_engine(
     model_dir: &std::path::Path,
-    model: AsrModel,
+    model_config: AsrModelConfig,
     precision: AsrPrecision,
     num_threads: i32,
     decoding: parapper_models::asr::backend::AsrDecodingStrategy,
@@ -51,7 +52,7 @@ fn build_asr_engine(
 ) -> Result<Box<dyn AsrEngine>> {
     parapper_models::asr::backend::build_engine_with_decoding_and_hotwords(
         model_dir,
-        model,
+        model_config,
         precision,
         num_threads,
         decoding,
@@ -62,7 +63,7 @@ fn build_asr_engine(
 #[cfg(all(test, not(feature = "real-asr-tests")))]
 fn build_asr_engine(
     _model_dir: &std::path::Path,
-    _model: AsrModel,
+    _model_config: AsrModelConfig,
     _precision: AsrPrecision,
     _num_threads: i32,
     _decoding: parapper_models::asr::backend::AsrDecodingStrategy,
@@ -104,6 +105,9 @@ fn decoding_strategy_for(
     }
 
     match (model, config.asr.mode) {
+        (AsrModel::KanariaJaLocal, AsrMode::Accurate) => AsrDecodingStrategy::ReazonModifiedBeam {
+            beam_size: parapper_models::asr::contracts::KANARIA.beam_size,
+        },
         (AsrModel::ReazonSpeechK2V2, AsrMode::Accurate) => {
             AsrDecodingStrategy::ReazonOneSpliceRerank {
                 beam_size: REAZON_PRODUCTION_BEAM_SIZE,
@@ -244,5 +248,25 @@ mod tests {
                 }
             )
         );
+    }
+
+    #[test]
+    fn kanaria_uses_greedy_or_width_four_beam_without_reazonspeech_reranking() {
+        let mut config = ParapperConfig::default();
+        config.asr.model = AsrModel::KanariaJaLocal;
+        for (mode, strategy) in [
+            (AsrMode::Fast, AsrDecodingStrategy::Greedy),
+            (
+                AsrMode::Accurate,
+                AsrDecodingStrategy::ReazonModifiedBeam { beam_size: 4 },
+            ),
+        ] {
+            config.asr.mode = mode;
+            let normalized = config.clone().normalized();
+            assert_eq!(
+                decoding_strategy_for(&normalized, normalized.asr.model),
+                strategy
+            );
+        }
     }
 }

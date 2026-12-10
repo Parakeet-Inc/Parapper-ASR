@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="recognition_service_channel">Speech recognition</string>
+    <string name="recognition_service_running">Parapper is listening</string>
+    <string name="recognition_service_stop">Stop</string>
+    <string name="recognition_notification_question">Parapper continues listening in the background. Would you like to receive a notification while it is listening?</string>
+    <string name="recognition_notification_accept">Send notifications</string>
+    <string name="recognition_notification_decline">No notifications</string>
+</resources>

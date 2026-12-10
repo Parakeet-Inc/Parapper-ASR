@@ -1,8 +1,13 @@
 import i18n from "i18next";
 import { initReactI18next } from "react-i18next";
 
+import { normalizeLanguage } from "./languages";
 import { en } from "./locales/en";
 import { ja } from "./locales/ja";
+import {
+  readLocalPreference,
+  saveLocalPreference,
+} from "../platform/local-preferences";
 
 const STORAGE_KEY = "parapper.language";
 
@@ -11,26 +16,17 @@ export const resources = {
   en: { translation: en },
 } as const;
 
-export type SupportedLanguage = keyof typeof resources;
-
-export const availableLanguages: {
-  code: SupportedLanguage;
-  labelKey: string;
-}[] = [
-  { code: "ja", labelKey: "language.ja" },
-  { code: "en", labelKey: "language.en" },
-];
-
-export const normalizeLanguage = (language: string | null | undefined) => {
-  const normalized = language?.toLowerCase().split("-")[0];
-  return normalized && normalized in resources
-    ? (normalized as SupportedLanguage)
-    : "ja";
-};
+export {
+  availableLanguages,
+  normalizeLanguage,
+  type SupportedLanguage,
+} from "./languages";
 
 const initialLanguage = normalizeLanguage(
-  localStorage.getItem(STORAGE_KEY) ?? navigator.language,
+  readLocalPreference(STORAGE_KEY) ?? navigator.language,
 );
+const html = globalThis.document?.documentElement;
+if (html) html.lang = initialLanguage;
 
 void i18n.use(initReactI18next).init({
   resources,
@@ -43,7 +39,9 @@ void i18n.use(initReactI18next).init({
 });
 
 i18n.on("languageChanged", (language) => {
-  localStorage.setItem(STORAGE_KEY, normalizeLanguage(language));
+  const locale = normalizeLanguage(language);
+  if (html) html.lang = locale;
+  saveLocalPreference(STORAGE_KEY, locale);
 });
 
 export default i18n;

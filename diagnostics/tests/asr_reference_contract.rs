@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, fs, path::PathBuf};
 
-use parapper_models::asr::{AsrModel, AsrPrecision};
+use parapper_models::asr::{AsrModelConfig, AsrPrecision};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -106,14 +106,6 @@ fn read_json<T: for<'de> Deserialize<'de>>(relative: &str) -> T {
         .unwrap_or_else(|error| panic!("failed to parse {}: {error}", path.display()))
 }
 
-fn serialized_model(model: AsrModel) -> String {
-    serde_json::to_value(model)
-        .expect("ASR model must serialize")
-        .as_str()
-        .expect("ASR model must serialize as a string")
-        .to_owned()
-}
-
 fn serialized_precision(precision: AsrPrecision) -> String {
     serde_json::to_value(precision)
         .expect("ASR precision must serialize")
@@ -128,21 +120,19 @@ fn reference_manifest_covers_the_product_asr_matrix_and_keeps_legacy_nemotron() 
         read_json("diagnostics/nemo-reference/reference-manifest.json");
     assert_eq!(manifest.schema_version, 1);
 
-    let product_models = [
-        AsrModel::ReazonSpeechK2V2,
-        AsrModel::NemoParakeetTdtCtc0_6BJa35000Int8,
-        AsrModel::NemoParakeetTdt0_6BV2Int8,
-        AsrModel::NemoParakeetTdt0_6BV3Int8,
-        AsrModel::NemotronSpeechStreamingEn0_6B160MsInt8,
-        AsrModel::NemotronSpeechStreamingEn0_6B560MsInt8,
-        AsrModel::Nemotron3_5AsrStreaming0_6B160MsInt8,
-        AsrModel::Nemotron3_5AsrStreaming0_6B560MsInt8,
-    ];
-    let expected: BTreeSet<_> = product_models
-        .iter()
-        .copied()
-        .map(serialized_model)
-        .collect();
+    let expected = [
+        "reazonspeech_k2_v2",
+        "nemo_parakeet_tdt_ctc_0_6b_ja_35000_int8",
+        "nemo_parakeet_tdt_0_6b_v2_int8",
+        "nemo_parakeet_tdt_0_6b_v3_int8",
+        "nemotron_speech_streaming_en_0_6b_160ms_int8",
+        "nemotron_speech_streaming_en_0_6b_560ms_int8",
+        "nemotron_3_5_asr_streaming_0_6b_160ms_int8",
+        "nemotron_3_5_asr_streaming_0_6b_560ms_int8",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<BTreeSet<_>>();
     let actual: BTreeSet<_> = manifest
         .models
         .iter()
@@ -150,12 +140,12 @@ fn reference_manifest_covers_the_product_asr_matrix_and_keeps_legacy_nemotron() 
         .collect();
     assert_eq!(actual, expected);
 
-    for model in product_models.iter().copied() {
-        let contract = manifest
-            .models
-            .iter()
-            .find(|contract| contract.app_model == serialized_model(model))
-            .expect("every product model must have a reference contract");
+    for contract in &manifest.models {
+        let model = AsrModelConfig::deserialize(serde::de::value::StrDeserializer::<
+            serde::de::value::Error,
+        >::new(&contract.app_model))
+        .expect("every reference names a supported product model")
+        .model;
         let expected_precisions: BTreeSet<_> = [
             AsrPrecision::Int8,
             AsrPrecision::Int8Float32,

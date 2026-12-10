@@ -12,9 +12,56 @@ pub struct DeviceInfo {
     pub id: String,
     pub host: String,
     pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input_kind: Option<AudioInputKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_kind: Option<AudioOutputKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_address: Option<String>,
     pub channels: u16,
     pub sample_rate: u32,
 }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum AudioInputKind {
+    BuiltIn,
+    Usb,
+    Bluetooth,
+    Headset,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum AudioOutputKind {
+    BuiltInSpeaker,
+    Earpiece,
+    Usb,
+    Bluetooth,
+    Headset,
+    Hdmi,
+    Line,
+}
+
+#[derive(Debug)]
+pub(crate) struct MissingInputDevice {
+    pub host: String,
+    pub id: String,
+}
+
+impl std::fmt::Display for MissingInputDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "explicit input endpoint was not found: host={}, id={}",
+            self.host, self.id
+        )
+    }
+}
+
+impl std::error::Error for MissingInputDevice {}
 
 pub(crate) struct InputDeviceSelection {
     pub device: Device,
@@ -68,6 +115,9 @@ pub(crate) fn selected_input_device(config: &ParapperConfig) -> Result<InputDevi
         config.input.device_host.as_deref(),
         config.input.device_id.as_deref(),
     ) {
+        #[cfg(target_os = "android")]
+        return selected_input_device_strict(host, id);
+        #[cfg(not(target_os = "android"))]
         if let Some(real_host) = loopback_source_host(host) {
             if LOOPBACK_SUPPORTED && let Some(selected) = find_loopback_device(real_host, id)? {
                 return Ok(selected);
@@ -115,9 +165,12 @@ where
     }
     .with_context(|| format!("failed to resolve explicit input endpoint: host={host}, id={id}"))?;
 
-    selected.ok_or_else(|| {
-        anyhow::anyhow!("explicit input endpoint was not found: host={host}, id={id}")
-    })
+    selected
+        .ok_or_else(|| MissingInputDevice {
+            host: host.to_owned(),
+            id: id.to_owned(),
+        })
+        .map_err(Into::into)
 }
 
 pub(crate) fn selected_output_device_by_id(
@@ -139,13 +192,13 @@ fn find_input_device(host_name: &str, device_id: &str) -> Result<Option<InputDev
             continue;
         }
         let host = cpal::host_from_id(host_id)?;
-        let input_devices = host.input_devices()?;
+        let input_devices = DeviceDirection::Input.devices(&host)?;
         for device in input_devices {
             let Some(device_info) = device_info(host_id, &device, DeviceDirection::Input) else {
                 continue;
             };
             if device_info.id == device_id {
-                let default_config = device.default_input_config()?;
+                let default_config = super::platform_stream::input_config(&device)?;
                 return Ok(Some(InputDeviceSelection {
                     device,
                     stream_config: default_config.config(),
@@ -164,7 +217,7 @@ fn find_output_device(host_name: &str, device_id: &str) -> Result<Option<OutputD
             continue;
         }
         let host = cpal::host_from_id(host_id)?;
-        let output_devices = host.output_devices()?;
+        let output_devices = DeviceDirection::Output.devices(&host)?;
         for device in output_devices {
             let Some(device_info) = device_info(host_id, &device, DeviceDirection::Output) else {
                 continue;
@@ -227,6 +280,10 @@ fn loopback_device_info(host_id: HostId, device: &Device) -> Option<DeviceInfo> 
         id: device_id(device),
         host: loopback_host_label(&host_name_from_id(host_id)),
         display_name: device_name(device),
+        input_kind: None,
+        input_address: None,
+        output_kind: None,
+        output_address: None,
         channels: stream_config.channels,
         sample_rate: stream_config.sample_rate,
     })
@@ -278,7 +335,7 @@ fn default_input_device() -> Result<InputDeviceSelection> {
         if device_info(host_id, &device, DeviceDirection::Input).is_none() {
             continue;
         }
-        let default_config = device.default_input_config()?;
+        let default_config = super::platform_stream::input_config(&device)?;
         return Ok(InputDeviceSelection {
             device,
             stream_config: default_config.config(),
@@ -307,10 +364,34 @@ fn default_output_device() -> Result<OutputDeviceSelection> {
 fn device_info(host_id: HostId, device: &Device, direction: DeviceDirection) -> Option<DeviceInfo> {
     let default_config = direction.default_config(device)?;
     let stream_config = default_config.config();
+    #[cfg(target_os = "android")]
+    let (input_kind, input_address, output_kind, output_address) =
+        match (direction, device.description()) {
+            (DeviceDirection::Input, Ok(description)) => {
+                let kind = android_input_kind(&description);
+                let address = if kind == Some(AudioInputKind::BuiltIn) {
+                    description.address().map(str::to_owned)
+                } else {
+                    None
+                };
+                (kind, address, None, None)
+            }
+            (DeviceDirection::Output, Ok(description)) => {
+                let (kind, address) = android_output_label_parts(&description);
+                (None, None, kind, address.map(str::to_owned))
+            }
+            (_, Err(_)) => (None, None, None, None),
+        };
+    #[cfg(not(target_os = "android"))]
+    let (input_kind, input_address, output_kind, output_address) = (None, None, None, None);
     Some(DeviceInfo {
         id: device_id(device),
         host: host_name_from_id(host_id),
         display_name: device_name(device),
+        input_kind,
+        input_address,
+        output_kind,
+        output_address,
         channels: stream_config.channels,
         sample_rate: stream_config.sample_rate,
     })
@@ -324,9 +405,47 @@ enum DeviceDirection {
 
 impl DeviceDirection {
     fn devices(self, host: &cpal::Host) -> Result<Box<dyn Iterator<Item = Device>>> {
+        #[cfg(target_os = "android")]
+        {
+            // The default route is selected separately and has no physical device ID.
+            let notification_speakers = match self {
+                Self::Input => Vec::new(),
+                Self::Output => super::android_output::notification_speaker_ids()?,
+            };
+            Ok(Box::new(host.devices()?.filter(move |device| {
+                let Some(id) = device.id().ok().and_then(|id| {
+                    super::platform_stream::aaudio_device_id(&id.1)
+                        .ok()
+                        .flatten()
+                }) else {
+                    return false;
+                };
+                !notification_speakers.contains(&id)
+                    && device
+                        .description()
+                        .is_ok_and(|description| self.accepts_android_device(&description))
+            })))
+        }
+        #[cfg(not(target_os = "android"))]
         match self {
             Self::Input => Ok(Box::new(host.input_devices()?)),
             Self::Output => Ok(Box::new(host.output_devices()?)),
+        }
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    fn accepts_android_device(self, description: &cpal::DeviceDescription) -> bool {
+        use cpal::DeviceDirection::{Duplex, Input, Output};
+
+        match self {
+            Self::Input => {
+                matches!(description.direction(), Input | Duplex)
+                    && android_input_kind(description).is_some()
+            }
+            Self::Output => {
+                matches!(description.direction(), Output | Duplex)
+                    && android_output_label_parts(description).0.is_some()
+            }
         }
     }
 
@@ -336,6 +455,46 @@ impl DeviceDirection {
             Self::Output => device.default_output_config().ok(),
         }
     }
+}
+
+#[cfg(any(target_os = "android", test))]
+fn android_input_kind(description: &cpal::DeviceDescription) -> Option<AudioInputKind> {
+    use cpal::{DeviceType, InterfaceType};
+
+    match (description.interface_type(), description.device_type()) {
+        (InterfaceType::BuiltIn, DeviceType::Microphone) => Some(AudioInputKind::BuiltIn),
+        (InterfaceType::Usb, _) => Some(AudioInputKind::Usb),
+        (InterfaceType::Bluetooth, DeviceType::Headset) => Some(AudioInputKind::Bluetooth),
+        (_, DeviceType::Headset) => Some(AudioInputKind::Headset),
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+fn android_output_label_parts(
+    description: &cpal::DeviceDescription,
+) -> (Option<AudioOutputKind>, Option<&str>) {
+    use cpal::{DeviceType, InterfaceType};
+
+    let kind = match (description.interface_type(), description.device_type()) {
+        (InterfaceType::BuiltIn, DeviceType::Speaker) => AudioOutputKind::BuiltInSpeaker,
+        (InterfaceType::BuiltIn, DeviceType::Earpiece) => AudioOutputKind::Earpiece,
+        (InterfaceType::Usb, _) => AudioOutputKind::Usb,
+        (InterfaceType::Bluetooth, _) => AudioOutputKind::Bluetooth,
+        (InterfaceType::Hdmi, _) => AudioOutputKind::Hdmi,
+        (InterfaceType::Line, _) => AudioOutputKind::Line,
+        (_, DeviceType::Headphones | DeviceType::Headset) => AudioOutputKind::Headset,
+        _ => return (None, None),
+    };
+    let address = if matches!(
+        kind,
+        AudioOutputKind::BuiltInSpeaker | AudioOutputKind::Earpiece
+    ) {
+        description.address()
+    } else {
+        None
+    };
+    (Some(kind), address)
 }
 
 fn available_non_asio_hosts() -> impl Iterator<Item = HostId> {
@@ -402,7 +561,112 @@ fn normalize_device_name(name: &str) -> String {
 mod tests {
     use std::cell::Cell;
 
-    use super::resolve_input_device_strict_with;
+    use super::{
+        AudioInputKind, AudioOutputKind, DeviceDirection, android_input_kind,
+        android_output_label_parts, resolve_input_device_strict_with,
+    };
+    use cpal::{
+        DeviceDescriptionBuilder,
+        DeviceDirection::{Duplex, Input, Output},
+        DeviceType::{Earpiece, Headphones, Headset, Microphone, Speaker, Tuner, Unknown, Virtual},
+        InterfaceType::{
+            Bluetooth, BuiltIn, Hdmi, Line, Unknown as UnknownInterface, Usb,
+            Virtual as VirtualInterface,
+        },
+    };
+
+    #[test]
+    fn android_lists_microphones_and_playback_outputs_by_kind() {
+        let routes = [
+            ("Built-in mic", Input, BuiltIn, Microphone, ""),
+            ("Top mic", Input, BuiltIn, Microphone, "top"),
+            ("Bottom mic", Input, BuiltIn, Microphone, "bottom"),
+            ("Back mic", Input, BuiltIn, Microphone, "back"),
+            ("Speaker", Output, BuiltIn, Speaker, "speaker_raw"),
+            ("Earpiece", Output, BuiltIn, Earpiece, "earpiece_raw"),
+            ("USB audio", Duplex, Usb, Unknown, ""),
+            ("USB speaker", Output, Usb, Unknown, "usb_raw"),
+            (
+                "Bluetooth speaker",
+                Output,
+                Bluetooth,
+                Speaker,
+                "bluetooth_raw",
+            ),
+            ("Wired headphones", Output, UnknownInterface, Headphones, ""),
+            ("Display", Output, Hdmi, Unknown, ""),
+            ("Line output", Output, Line, Unknown, ""),
+            ("Telephony", Output, UnknownInterface, Unknown, ""),
+            ("FM out", Output, UnknownInterface, Tuner, ""),
+            (
+                "Remote submix output",
+                Output,
+                VirtualInterface,
+                Virtual,
+                "",
+            ),
+            ("Bluetooth headset", Input, Bluetooth, Headset, ""),
+            ("Bluetooth broadcast", Input, Bluetooth, Unknown, ""),
+            ("Wired headset", Input, UnknownInterface, Headset, ""),
+            ("Telephone receiver", Input, UnknownInterface, Unknown, ""),
+            ("Remote submix", Input, VirtualInterface, Virtual, ""),
+            ("FM tuner", Input, UnknownInterface, Tuner, ""),
+            ("Echo reference", Input, UnknownInterface, Unknown, ""),
+        ]
+        .map(|(name, direction, interface, device_type, address)| {
+            DeviceDescriptionBuilder::new(name.to_owned())
+                .direction(direction)
+                .interface_type(interface)
+                .device_type(device_type)
+                .address(address)
+                .build()
+        });
+
+        let inputs: Vec<_> = routes
+            .iter()
+            .filter(|description| DeviceDirection::Input.accepts_android_device(description))
+            .map(|description| (description.name(), android_input_kind(description)))
+            .collect();
+        assert_eq!(
+            inputs,
+            [
+                ("Built-in mic", Some(AudioInputKind::BuiltIn)),
+                ("Top mic", Some(AudioInputKind::BuiltIn)),
+                ("Bottom mic", Some(AudioInputKind::BuiltIn)),
+                ("Back mic", Some(AudioInputKind::BuiltIn)),
+                ("USB audio", Some(AudioInputKind::Usb)),
+                ("Bluetooth headset", Some(AudioInputKind::Bluetooth)),
+                ("Wired headset", Some(AudioInputKind::Headset)),
+            ]
+        );
+        let outputs: Vec<_> = routes
+            .iter()
+            .filter(|description| DeviceDirection::Output.accepts_android_device(description))
+            .map(|description| (description.name(), android_output_label_parts(description)))
+            .collect();
+        assert_eq!(
+            outputs,
+            [
+                (
+                    "Speaker",
+                    (Some(AudioOutputKind::BuiltInSpeaker), Some("speaker_raw"))
+                ),
+                (
+                    "Earpiece",
+                    (Some(AudioOutputKind::Earpiece), Some("earpiece_raw"))
+                ),
+                ("USB audio", (Some(AudioOutputKind::Usb), None)),
+                ("USB speaker", (Some(AudioOutputKind::Usb), None)),
+                (
+                    "Bluetooth speaker",
+                    (Some(AudioOutputKind::Bluetooth), None)
+                ),
+                ("Wired headphones", (Some(AudioOutputKind::Headset), None)),
+                ("Display", (Some(AudioOutputKind::Hdmi), None)),
+                ("Line output", (Some(AudioOutputKind::Line), None)),
+            ]
+        );
+    }
 
     #[test]
     fn strict_resolver_returns_exact_physical_match_without_trying_loopback() {
@@ -453,6 +717,13 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "explicit input endpoint was not found: host=WASAPI, id=missing-mic"
+        );
+        let missing = error
+            .downcast_ref::<super::MissingInputDevice>()
+            .expect("missing devices must be distinguishable from stream failures");
+        assert_eq!(
+            (missing.host.as_str(), missing.id.as_str()),
+            ("WASAPI", "missing-mic")
         );
         assert_eq!(physical_calls.get(), 1);
         assert_eq!(loopback_calls.get(), 0);

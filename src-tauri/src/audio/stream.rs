@@ -6,7 +6,7 @@ use std::sync::{
 use std::{error::Error, fmt};
 
 use anyhow::{Context, Result};
-use cpal::{Device, Sample, SampleFormat, SizedSample, Stream, StreamConfig, traits::DeviceTrait};
+use cpal::{Device, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
 use dasp_sample::ToSample;
 
 /// Monotonic sequence assigned by a capture endpoint to one callback payload.
@@ -218,17 +218,10 @@ where
 {
     let channel_count = config.channels;
     let next_sequence = AtomicU64::new(1);
-    let err_fn = |err| log::warn!("Explicit audio input stream error: {err}");
-    device
-        .build_input_stream(
-            config,
-            move |data: &[T], _| {
-                enqueue_interleaved_capture(data, channel_count, &next_sequence, &sender);
-            },
-            err_fn,
-            None,
-        )
-        .context("Failed to build explicit input stream")
+    super::platform_stream::input(device, config, move |data: &[T]| {
+        enqueue_interleaved_capture(data, channel_count, &next_sequence, &sender);
+    })
+    .context("Failed to build explicit input stream")
 }
 
 fn enqueue_interleaved_capture<T>(
@@ -277,23 +270,16 @@ where
     T: Sample + SizedSample + ToSample<f32>,
 {
     let channels = usize::from(config.channels);
-    let err_fn = |err| log::warn!("Audio input stream error: {err}");
-    device
-        .build_input_stream(
-            config,
-            move |data: &[T], _| {
-                if channels == 0 || data.is_empty() {
-                    return;
-                }
+    super::platform_stream::input(device, config, move |data: &[T]| {
+        if channels == 0 || data.is_empty() {
+            return;
+        }
 
-                let samples = interleaved_to_mono(data, channels);
-                let chunk = InputChunk::new(samples);
-                enqueue_input_chunk(&sender, chunk);
-            },
-            err_fn,
-            None,
-        )
-        .context("Failed to build input stream")
+        let samples = interleaved_to_mono(data, channels);
+        let chunk = InputChunk::new(samples);
+        enqueue_input_chunk(&sender, chunk);
+    })
+    .context("Failed to build input stream")
 }
 
 #[expect(clippy::cast_precision_loss)]

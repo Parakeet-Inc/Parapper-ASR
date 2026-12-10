@@ -47,7 +47,7 @@ fn route_selection_for_namo_root_segment_connected_to_open_turn_uses_open_turn_r
 fn namo_streaming_interim_open_turn_does_not_capture_next_root_before_td_continue() {
     let mut builder = RecognitionSessionTestBuilder::new()
         .asr_model(AsrModel::ReazonSpeechK2V2)
-        .interim_asr_model(AsrModel::Nemotron3_5AsrStreaming0_6B560MsInt8)
+        .interim_asr_model(AsrModel::Nemotron3_5AsrStreaming0_6BInt8)
         .turn_detector(TurnDetector::Namo)
         .interim_display(true);
     let asr_handle = builder.use_manual_asr();
@@ -102,7 +102,7 @@ fn namo_streaming_interim_open_turn_does_not_capture_next_root_before_td_continu
 fn split_asr_interim_display_uses_interim_model() {
     let mut builder = RecognitionSessionTestBuilder::new()
         .asr_model(AsrModel::ReazonSpeechK2V2)
-        .interim_asr_model(AsrModel::NemotronSpeechStreamingEn0_6B160MsInt8)
+        .interim_asr_model(AsrModel::NemotronSpeechStreamingEn0_6BInt8)
         .turn_detector(TurnDetector::Simple);
     let asr_handle = builder.use_manual_asr();
     let _outputs = builder.use_recording_sink();
@@ -121,7 +121,7 @@ fn split_asr_interim_display_uses_interim_model() {
     assert_eq!(submitted[0].kind, AsrTaskKind::InterimDisplay);
     assert_eq!(
         submitted[0].route,
-        RecognitionRoute::from_model(AsrModel::NemotronSpeechStreamingEn0_6B160MsInt8),
+        RecognitionRoute::from_model(AsrModel::NemotronSpeechStreamingEn0_6BInt8),
         "interim display ASR must use the interim-only ASR model instead of the primary model"
     );
 }
@@ -130,7 +130,7 @@ fn split_asr_interim_display_uses_interim_model() {
 fn split_asr_completion_uses_primary_model_even_after_interim_draft_route() {
     let mut builder = RecognitionSessionTestBuilder::new()
         .asr_model(AsrModel::ReazonSpeechK2V2)
-        .interim_asr_model(AsrModel::NemotronSpeechStreamingEn0_6B160MsInt8)
+        .interim_asr_model(AsrModel::NemotronSpeechStreamingEn0_6BInt8)
         .turn_detector(TurnDetector::Namo);
     let asr_handle = builder.use_manual_asr();
     let _outputs = builder.use_recording_sink();
@@ -141,7 +141,7 @@ fn split_asr_completion_uses_primary_model_even_after_interim_draft_route() {
         None,
         &[1.0],
         &[vad(true)],
-        RecognitionRoute::from_model(AsrModel::NemotronSpeechStreamingEn0_6B160MsInt8),
+        RecognitionRoute::from_model(AsrModel::NemotronSpeechStreamingEn0_6BInt8),
         "interim".to_string(),
         0,
     );
@@ -167,7 +167,7 @@ fn split_asr_completion_uses_primary_model_even_after_interim_draft_route() {
 fn split_asr_rerecognition_uses_primary_model_even_after_interim_draft_route() {
     let mut builder = RecognitionSessionTestBuilder::new()
         .asr_model(AsrModel::ReazonSpeechK2V2)
-        .interim_asr_model(AsrModel::NemotronSpeechStreamingEn0_6B160MsInt8)
+        .interim_asr_model(AsrModel::NemotronSpeechStreamingEn0_6BInt8)
         .turn_detector(TurnDetector::Namo);
     let _asr_handle = builder.use_manual_asr();
     let _outputs = builder.use_recording_sink();
@@ -178,7 +178,7 @@ fn split_asr_rerecognition_uses_primary_model_even_after_interim_draft_route() {
         None,
         &[1.0; 16],
         &[vad(true)],
-        RecognitionRoute::from_model(AsrModel::NemotronSpeechStreamingEn0_6B160MsInt8),
+        RecognitionRoute::from_model(AsrModel::NemotronSpeechStreamingEn0_6BInt8),
         "interim".to_string(),
         0,
     );

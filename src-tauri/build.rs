@@ -14,6 +14,10 @@ fn copy_onnx_runtime_dlls() {
     const ONNX_RUNTIME_PREBUILT_DIR: &str = "onnxruntime-win-x64-1.24.4";
     const LIBRARIES: &[&str] = &["onnxruntime.dll", "onnxruntime_providers_shared.dll"];
 
+    if !build_target_is("windows") {
+        return;
+    }
+
     let Ok(manifest_dir) = env::var("CARGO_MANIFEST_DIR") else {
         return;
     };
@@ -81,6 +85,10 @@ fn copy_onnx_runtime_dlls() {}
 #[cfg(target_os = "macos")]
 fn copy_macos_onnx_runtime_libraries() {
     use std::{env, fs, path::PathBuf};
+
+    if !build_target_is("macos") {
+        return;
+    }
 
     const ONNX_RUNTIME_PREBUILT_DIR: &str = "onnxruntime-osx-arm64-1.24.4";
     const LIBRARIES: &[&str] = &["libonnxruntime.dylib", "libonnxruntime.1.24.4.dylib"];
@@ -155,26 +163,31 @@ fn copy_macos_onnx_runtime_libraries() {}
 
 #[cfg(target_os = "macos")]
 fn configure_macos_runtime_library_path() {
+    if !build_target_is("macos") {
+        return;
+    }
     println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Resources/macos-runtime");
 }
 
 #[cfg(not(target_os = "macos"))]
 fn configure_macos_runtime_library_path() {}
 
-#[cfg(windows)]
 fn tauri_build_attributes() -> tauri_build::Attributes {
-    tauri_build::Attributes::new()
-        .windows_attributes(tauri_build::WindowsAttributes::new_without_app_manifest())
-}
-
-#[cfg(not(windows))]
-fn tauri_build_attributes() -> tauri_build::Attributes {
-    tauri_build::Attributes::new()
+    let attributes = tauri_build::Attributes::new();
+    if build_target_is("windows") {
+        attributes.windows_attributes(tauri_build::WindowsAttributes::new_without_app_manifest())
+    } else {
+        attributes
+    }
 }
 
 #[cfg(windows)]
 fn configure_windows_common_controls_manifest() {
     use std::{env, fs};
+
+    if !build_target_is("windows") {
+        return;
+    }
 
     let Some(out_dir) = env::var_os("OUT_DIR") else {
         return;
@@ -212,3 +225,7 @@ fn configure_windows_common_controls_manifest() {
 
 #[cfg(not(windows))]
 fn configure_windows_common_controls_manifest() {}
+
+fn build_target_is(os: &str) -> bool {
+    std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok(os)
+}

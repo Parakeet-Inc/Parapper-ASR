@@ -60,9 +60,9 @@ UI は設定と実行状態の表示に集中し、認識後の配送やキュ�
 | `NoiseCancellationSettings` | ノイズ除去モデルと有効/無効                                       | `config/`, `audio::noise_cancellation`                                 |
 | `VadSettings`               | VAD 閾値、Turn Detector の途中経過表示 / 完了判定タイミング       | `config/`, `parapper-stt-engine::{segmentation, turn}`                 |
 | `AsrSettings`               | 確定用 / 途中表示用 ASR model、多言語 ASR、full ASR の再実行      | `config/`, `parapper-stt-engine::{asr, transcription, turn}`, `model/` |
-| `TranslationSettings`       | YNC / local翻訳mapping、local翻訳HTTP listener                    | `config/`, `delivery::common::mapping`, `translation/`, `state.rs`     |
+| `TranslationSettings`       | YNC / local翻訳mapping、local翻訳HTTP listener                    | `config/`, `delivery::common::mapping`, `translation/`, `state/`       |
 | `SpeechSettings`            | 読み上げ mapping、YNC talker、local TTS voice、出力デバイス、音量 | `config/`, `synthesis/{request,local}.rs`, `playback/`                 |
-| `OtherSettings`             | preset、log 上限、reset                                           | `commands.rs`, `config/preset.rs`, `config/settings.rs`                |
+| `OtherSettings`             | preset、log 上限、reset                                           | `commands.rs`, `config/preset.rs`, `config/settings/`                  |
 | `LicenseSettings`           | license 表示                                                      | フロントエンド側の表示データと bundled license metadata                |
 
 ### 実行パネル
@@ -84,9 +84,9 @@ UI は設定と実行状態の表示に集中し、認識後の配送やキュ�
 
 ```text
 start_recognition command
-  -> state.rs
+  -> state/
   -> recognition::RunningRecognitionInput
-     -> audio/input.rs が PCM を取得
+     -> audio/input/ が PCM を取得
      -> control::input::RecognitionOuterLoop
         -> AudioInputProcessor / VAD
         -> control::driver::RecognitionDriver
@@ -134,14 +134,14 @@ YNC speech は外部プラグイン側にキューがあるため、Parapper 側
 | イベント                             | 発行元                                 | UI の受け取り先             | 目的                                                                                        |
 | ------------------------------------ | -------------------------------------- | --------------------------- | ------------------------------------------------------------------------------------------- |
 | `parapper://status`                  | `commands.rs` / WebSocket backend      | runtime state               | idle / waiting / listening / draining / stopped / error                                     |
-| `parapper://input-level`             | `audio/input.rs`                       | `RuntimePanel`              | 入力レベル表示                                                                              |
-| `parapper://vad-state`               | `recognition/input.rs`                 | runtime state               | speech/silence state                                                                        |
+| `parapper://input-level`             | `audio/input/processing/capture_processor.rs` | `RuntimePanel`              | 入力レベル表示                                                                              |
+| `parapper://vad-state`               | `recognition/input/source_loop.rs`             | runtime state               | speech/silence state                                                                        |
 | `parapper://recognized-text`         | `delivery/sinks/ui_event.rs`           | `RecognitionLog`            | ASR text upsert。payload は `RecognitionSourceMeta` で turn / segment / revision を識別する |
 | `parapper://translated-text`         | `translation/pipeline.rs`              | `TranslationSidePanel`      | translated text upsert                                                                      |
 | `parapper://speech-request`          | `synthesis/dispatch.rs`                | runtime state               | speech accepted/failure、delay warning                                                      |
 | `parapper://connection-state`        | delivery/connect checks                | `StatusBadges`              | 外部接続の availability                                                                     |
 | `parapper://osc-mute-state`          | `delivery/sinks/vrchat_mute.rs`        | runtime state               | YNC送信前に確認したVRChat mute状態                                                          |
-| `parapper://model-download-progress` | `model/manager.rs`                     | onboarding/settings         | モデルダウンロード進捗                                                                      |
+| `parapper://model-download-progress` | `model/manager/transfer.rs`             | onboarding/settings         | モデルダウンロード進捗                                                                      |
 | `parapper://asr-missing`             | `recognition/events.rs`                | `RecognitionLog` warning    | `kind` で ASR / SLI / TD の missing model を区別する                                        |
 | `parapper://error`                   | `error_event.rs`                       | notifications/runtime state | structured warning/error                                                                    |
 
@@ -150,9 +150,9 @@ YNC speech は外部プラグイン側にキューがあるため、Parapper 側
 | コマンド分類       | 例                                                                  | バックエンドの責務                        |
 | ------------------ | ------------------------------------------------------------------- | ----------------------------------------- |
 | 設定               | `get_config`, `save_config`, `reset_config`, preset commands        | `config/`, `commands.rs`                  |
-| 実行状態           | `start_recognition`, `stop_recognition`, `get_recognition_status`   | `state.rs`, `recognition/`                |
+| 実行状態           | `start_recognition`, `stop_recognition`, `get_recognition_status`   | `state/`, `recognition/`                  |
 | モデル             | `get_model_status`, `download_models`, local model commands         | `model/`                                  |
-| 翻訳HTTP listener  | `start_translation_http_listener`, `stop_translation_http_listener` | `state.rs`, `translation/http_server.rs` |
+| 翻訳HTTP listener  | `start_translation_http_listener`, `stop_translation_http_listener` | `state/`, `translation/http_server/`     |
 | 音声ファイル / log | `save_recognition_csv`, `save_asr_input_wav`                        | `commands.rs`, `audio/`                   |
 | YNC plugin         | `fetch_neo_voice_list`, `neo_speech_stop`, `neo_speech_test`        | `connect::ync`, `synthesis` config values |
 

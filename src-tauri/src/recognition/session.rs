@@ -29,7 +29,7 @@ use crate::recognition::{
 
 static NEXT_TURN_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
-fn take_next_turn_session_id() -> u64 {
+pub(crate) fn take_next_turn_session_id() -> u64 {
     NEXT_TURN_SESSION_ID.fetch_add(1, Ordering::Relaxed)
 }
 

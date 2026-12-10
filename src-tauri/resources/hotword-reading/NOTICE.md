@@ -5,13 +5,15 @@ This notice and the complete Apache License 2.0 text in
 Settings > Licenses > Built-in hotword reading dictionary notices.
 
 `sudachi-en-readings.tsv.zst` is a filtered derivative of SudachiDict Full
-20260428. Only ASCII surface forms and their kana readings are retained.
+20260723 (the small, core and notcore source lexicons). Only ASCII surface
+forms and their kana readings are retained.
 `sudachi-kanji-readings.tsv.zst` is a filtered derivative of SudachiDict Full
-20260428. Only surface forms containing Kanji and their kana readings are retained.
+20260723. Only surface forms containing Kanji and their kana readings are retained.
 SudachiDict is distributed under the Apache License 2.0 and contains data from
 UniDic and NEologd. The upstream legal notices remain authoritative:
 
-- https://github.com/WorksApplications/SudachiDict/releases/tag/v20260428
+- https://github.com/WorksApplications/SudachiDict/releases/tag/v20260723
+- https://sudachi.s3.ap-northeast-1.amazonaws.com/sudachidict-raw/v1/20260723/
 - https://github.com/WorksApplications/SudachiDict/blob/develop/LEGAL
 - https://www.apache.org/licenses/LICENSE-2.0
 
@@ -36,8 +38,8 @@ acknowledges its origin as requested by the maintainers.
 Generated artifact SHA-256:
 
 - `sudachi-en-readings.tsv.zst`:
-  `3c8d9aa9d119779d42f195c0508cf1fc3aa14206f548f76565ddca455e0e554f`
+  `107f039ddd5c8bc3b7ee924404be653140e4084ba72baef48c0bfa1611b46eac`
 - `sudachi-kanji-readings.tsv.zst`:
-  `bc6a7e2778981e18989c01b85b5115661304e01d5fbae6e23984397feba29b66`
+  `3e7917e7b86d1c612231e5155d7070f86189a6b675def3819b481719ad32451f`
 - `cmudict-arpabet.tsv.zst`:
   `7a7c9f2b779fc9cc5981286c86e3901df3ccbd715ca8630c2e34f02d2c61e341`

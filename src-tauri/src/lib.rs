@@ -163,6 +163,8 @@ macro_rules! parapper_config_field {
     };
 }
 
+#[cfg(target_os = "android")]
+mod android_microphone;
 mod audio;
 #[cfg(not(test))]
 mod commands;
@@ -172,6 +174,7 @@ mod connect;
 mod delivery;
 mod error_event;
 mod hotword_reading;
+mod lan_captions;
 mod model;
 mod playback;
 mod recognition;
@@ -193,7 +196,13 @@ mod processing;
 ///
 /// Panics if the Tauri application cannot be built or run.
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "android")]
+    let builder = builder
+        .plugin(android_microphone::init())
+        .plugin(lan_captions::sender::android::scanner_plugin())
+        .manage(lan_captions::sender::android::SenderSlot::default());
+    let builder = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(
             tauri_plugin_log::Builder::new()
@@ -243,6 +252,8 @@ pub fn run() {
             commands::get_output_audio_devices,
             commands::request_loopback_audio_permission,
             commands::open_system_audio_permission_settings,
+            #[cfg(target_os = "android")]
+            commands::open_microphone_permission_settings,
             commands::find_neo_http_port,
             commands::find_ync_plugin_http_port,
             commands::check_neo_http_available,
@@ -263,7 +274,18 @@ pub fn run() {
             commands::get_recognition_status,
             commands::start_recognition,
             commands::stop_recognition,
-        ])
+            commands::start_lan_caption_receiver,
+            commands::stop_lan_caption_receiver,
+            commands::lan_caption_receiver_status,
+            commands::scan_lan_caption_offer,
+            commands::lan_caption_sender_connected,
+            commands::disconnect_lan_caption_sender,
+            #[cfg(target_os = "android")]
+            commands::update_lan_caption_profile,
+        ]);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let builder = builder.manage(lan_captions::ReceiverSlot::default());
+    builder
         .run(tauri::generate_context!())
         .expect("error while building tauri application");
 }

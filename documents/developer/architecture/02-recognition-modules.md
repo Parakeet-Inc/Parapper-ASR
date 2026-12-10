@@ -16,10 +16,10 @@ src-tauri/src/recognition/
   session.rs             composition root
   driver.rs              blocking loop / shutdown deadline
   model_factory.rs       Tauri path解決とnative model構築
-  asr_worker.rs          ASR worker thread / queue / clock / warning event
+  asr_worker/            ASR worker thread / clock / warning event / pool / queue
   language_adapter.rs    SLIの構築とwarning adapter
   turn_adapter.rs        Namo/Morphの構築とport adapter
-  input.rs               audio/network入力処理
+  input/                 audio/network入力処理 / startup / scheduler / runtime config
   input_source.rs        bounded inputと切断policy
   output_sink.rs         desktop/WebSocket output接続
   events.rs              Tauri event DTOとemit

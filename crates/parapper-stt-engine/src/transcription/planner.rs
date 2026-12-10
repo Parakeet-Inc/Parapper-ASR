@@ -28,7 +28,7 @@ pub struct PendingAsrSegment {
     pub reason: SegmentCloseReason,
     pub range: AudioRange,
     /// Monotonic occurrence time, comparable across source sessions.
-    pub queued_at: std::time::Instant,
+    pub queued_at: web_time::Instant,
     pub created_at_frame: VadFrameIndex,
 }
 
@@ -155,7 +155,8 @@ impl AsrRequestSegmentPlan {
             source_audio.extend_from_slice(&segment.source_audio);
             source_vad_results.extend_from_slice(&segment.source_vad_results);
         }
-        if self.kind == AsrTaskKind::InterimDisplay && !route_selection.route.model.is_nemotron() {
+        if self.kind == AsrTaskKind::InterimDisplay && !route_selection.route.model().is_nemotron()
+        {
             ensure_asr_request_edge_silence(
                 config.vad_interval_ms,
                 &mut audio,
@@ -419,7 +420,7 @@ mod tests {
             vad_results,
             reason,
             range: AudioRange::new(GlobalSampleIndex(range.start), GlobalSampleIndex(range.end)),
-            queued_at: std::time::Instant::now(),
+            queued_at: web_time::Instant::now(),
             created_at_frame: VadFrameIndex(segment_id),
         }
     }

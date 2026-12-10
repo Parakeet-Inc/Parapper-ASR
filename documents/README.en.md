@@ -18,6 +18,12 @@ It supports [Yukarinette Connector NEO](https://nmori.github.io/yncneo-Docs/) ("
 - The 3D model is the [official Mini Zundamon VRM avatar](https://tohozunko.booth.pm/items/7304529).
 - [VSeeFace](https://www.vseeface.icu/) captures the 3D model's motion.
 
+### Browser demo
+
+Transcribe microphone audio on a PC or smartphone in a supported browser without downloading the app. Kanaria v1.0 produces final Japanese captions. Nemotron 3.5 Japanese produces interim captions in streaming mode with a default latency setting of 320 ms. [Parapper Browser on Hugging Face](https://huggingface.co/spaces/Parakeet-Inc/parapper-browser)
+
+For microphone access or LAN captions, open the app directly using the link in the Space description.
+
 ## Features
 
 Parapper aims to be easy to use in situations where it runs alongside other software on the same PC, such as streaming or VRChat.
@@ -31,22 +37,25 @@ Parapper aims to be easy to use in situations where it runs alongside other soft
 - **Multilingual**: ASR supports Japanese, English, and other languages including European ones. The UI is available in Japanese and English.
 - **Ready-to-use presets**: Choose lightweight or streaming captions in Japanese or English, accurate Japanese captions, or local Japanese-to-English / English-to-Japanese translation captions.
 
+The Japanese onboarding presets use Kanaria for final captions. All Japanese presets except Lightweight use Nemotron 3.5 Japanese for interim captions. The translation presets use CAT-Translate in both directions between Japanese and English.
+
 ## What it can do
 
 - **Connect**: Send recognition, translation, and speech results to YNC NEO for stream subtitles and integration with other tools. Sending can be toggled automatically based on your VRChat mute state.
 - **NC (noise cancellation)**: Suppresses noise from your microphone environment so recognition works on clean audio.
 - **VAD / Turn Detector**: Detects whether you are speaking and decides where utterances end.
 - **ASR (speech recognition)**: Transcribes your speech from the microphone in real time. A dedicated streaming ASR model can be combined for interim display.
-- **MT (translation)**: Translates recognized sentences between Japanese and English. Each mapping can use either the YNC NEO translation plugin or a local model. Local translation can also be exposed to other apps through YNC Custom JSON and OpenAI-compatible localhost endpoints.
-- **TTS (text-to-speech)**: Reads out recognition and translation results.
+- **MT (translation)**: Translates recognized sentences between Japanese and English. On desktop, you can choose the input profile and source language for each mapping. Each mapping can use either the YNC NEO translation plugin or a local model. Local translation can also be exposed to other apps through YNC Custom JSON and OpenAI-compatible localhost endpoints.
+- **TTS (text-to-speech)**: Reads out recognition and translation results. On desktop, you can choose the input profile and language to read aloud.
+- **LAN captions**: Receive captions on the desktop app from a browser or Android device on the same LAN. Generate the pairing QR code from the desktop app. [Pairing instructions](./developer/browser-release.md#pcへ字幕を送る)
 - **More**: Save and switch per-use-case setting presets, keep recognition history, and review captured audio with the logging features.
 
 ## Supported models
 
 When you pick a preset on first launch, the required models are downloaded automatically. Models are stored in the app's data directory and can be used offline afterwards.
 
-- **ASR**: Japanese (ReazonSpeech / NeMo Parakeet TDT CTC) / English / multilingual (25 European languages including English)
-- **Streaming ASR (for interim display)**: English (Nemotron Speech Streaming) / multilingual (Nemotron 3.5 ASR Streaming, 29 languages including Japanese and English) (optional)
+- **ASR**: Japanese (Kanaria, ReazonSpeech K2 v2, NeMo Parakeet TDT CTC), English, and European multilingual models
+- **Streaming ASR (for interim display)**: Nemotron 3.5 Japanese, Nemotron 3.5 Multilingual, and Nemotron English (optional)
 - **VAD**: Speech segment detection
 - **Turn Detector**: Utterance-completion models for Japanese / English / multilingual (optional)
 - **Japanese morphological dictionary**: Japanese grammar boundary detection for Morph / Namo
@@ -60,7 +69,11 @@ For model names and supported languages, see [how-to-use.md](./how-to-use.md) (J
 
 ### Windows
 
-Download and run the latest Windows x64 `.msi` installer from the [Releases](https://github.com/Parakeet-Inc/Parapper-ASR/releases) page.
+Published Windows x64 `.msi` installers are available on the [Releases](https://github.com/Parakeet-Inc/Parapper-ASR/releases) page.
+
+### Android
+
+You can build an APK for arm64 devices running Android 14 (API 34) or later. Once you start microphone recognition in Parapper, it can continue while you use another app. [Android APK build instructions](./developer/development-help.md#android-apkのローカルビルド) (Japanese)
 
 ### macOS
 
@@ -68,13 +81,19 @@ The current release workflow does not publish a prebuilt macOS archive. macOS us
 
 > YNC NEO integration (subtitle sending, translation plugin, speech plugin) is Windows-only. On macOS, use local translation and local TTS for translation and speech output.
 
+### Upgrading from v0.5.1 to v0.6.0
+
+Translation and text-to-speech mappings from v0.5.1 have an unassigned input source after upgrading. To use a mapping, select a profile or **All input sources** under **Input source (STT profile)** and save. The same applies to saved presets from v0.5.1.
+
+Input gain settings above +20 dB are reduced to +20 dB on upgrade. If the settings file cannot be loaded at startup, Parapper backs it up and opens with default settings after showing a warning.
+
 ## Usage
 
 1. Launch the app. The onboarding screen opens on first launch.
 2. Choose the display language in `UIの使用言語 / UI language`.
 3. Pick your first workflow in `Config preset` and press "Apply and download models".
    - Parapper downloads every asset required by the selected preset. Depending on its settings, this can include ASR, interim ASR, VAD, Turn Detector, the Japanese morphological dictionary, noise cancellation, local translation, and local TTS models.
-   - Note: using the Japanese model (ReazonSpeech K2 v2) at `int8-fp32` downloads about 170 MB including the VAD model. This may take a while depending on your connection.
+   - Download size depends on the selected models. Japanese streaming captions download both Kanaria and Nemotron 3.5 Japanese on first use.
 4. Select the input device on the main screen and check the input level.
 5. Open the settings panel as needed and adjust `Connect` / `NC` / `VAD` / `ASR` / `MT` / `TTS` / `Other` / `License`.
 6. Press "Start" to begin recognition.
@@ -102,6 +121,8 @@ Combine them — "subtitles by Parapper, voice by Paravo" — to build a real-ti
 ## Licenses
 
 - [Parapper](../LICENSE): MIT
+- [Kanaria v1.0](https://huggingface.co/Parakeet-Inc/kanaria): Apache-2.0
+- [Nemotron 3.5 ASR Streaming Japanese v0.1](https://huggingface.co/Parakeet-Inc/nemotron-3.5-asr-streaming-japanese): OpenMDW-1.1
 - [ReazonSpeech K2 v2](https://huggingface.co/reazon-research/reazonspeech-k2-v2): Apache-2.0
 - [Parapper NeMo Parakeet TDT CTC 0.6B Ja ONNX](https://huggingface.co/nadare/parakeet-tdt_ctc-0.6b-ja-onnx-dynamic-int8): CC-BY-4.0. Derived from [NVIDIA Parakeet TDT CTC 0.6B Ja](https://huggingface.co/nvidia/parakeet-tdt_ctc-0.6b-ja), with ONNX re-export, a shared encoder, and selected weight quantization.
 - [NeMo Parakeet TDT 0.6B v2 int8](https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8): CC-BY-4.0

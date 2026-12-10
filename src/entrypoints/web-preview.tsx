@@ -12,7 +12,7 @@ import { createRoot } from "react-dom/client";
 
 import "../i18n";
 import { App } from "../app";
-import { theme } from "../lib/theme";
+import { theme } from "../components/ui/theme";
 import {
   createMemoryFrontendServices,
   memoryCapabilities,

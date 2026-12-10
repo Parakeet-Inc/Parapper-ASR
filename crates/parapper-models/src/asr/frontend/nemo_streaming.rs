@@ -11,14 +11,18 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow, bail};
 use realfft::{RealFftPlanner, RealToComplex};
 
+use crate::asr::contracts::{
+    NEMOTRON, NEMOTRON_FEATURE_FRAME_MS, NEMOTRON_STREAM_BOOTSTRAP_SAMPLES,
+    NEMOTRON_STREAM_FADE_SAMPLES, NemotronLatency,
+};
 use crate::{AsrSpeechRangeSamples, AsrStreamConfig, SAMPLE_RATE_HZ};
 
 const FFT_SIZE: usize = 512;
 const WINDOW_SIZE: usize = 400;
-const WINDOW_STRIDE: usize = 160;
+const WINDOW_STRIDE: usize = (SAMPLE_RATE_HZ * NEMOTRON_FEATURE_FRAME_MS / 1_000) as usize;
 const FIRST_FRAME_OFFSET: isize = -120;
 const PREEMPHASIS: f32 = 0.97;
-const MEL_BINS: usize = 128;
+const MEL_BINS: usize = NEMOTRON.feature_bins;
 const LOG_GUARD: f32 = 5.960_464_5e-8;
 const SLANEY_LOG_STEP: f64 = 0.068_751_777_420_949_12;
 
@@ -34,6 +38,16 @@ pub struct NemoStreamingAdapter {
 }
 
 impl NemoStreamingAdapter {
+    #[must_use]
+    pub fn for_nemotron(latency: NemotronLatency) -> Self {
+        Self::new(
+            latency.window_frames,
+            latency.shift_frames,
+            NEMOTRON_STREAM_BOOTSTRAP_SAMPLES,
+            NEMOTRON_STREAM_FADE_SAMPLES,
+        )
+    }
+
     #[must_use]
     pub fn new(
         window_frames: usize,

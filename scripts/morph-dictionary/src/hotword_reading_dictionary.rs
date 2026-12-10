@@ -1,14 +1,15 @@
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     fs,
     io::{BufRead, BufReader, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result};
 use unicode_normalization::UnicodeNormalization;
 
-const MAX_SUDACHI_READINGS: usize = 3;
+const MAX_SUDACHI_ENGLISH_READINGS: usize = 3;
 const MAX_CMU_PRONUNCIATIONS: usize = 2;
 
 fn normalized_english_key(value: &str) -> Option<String> {
@@ -48,26 +49,29 @@ fn is_kana_reading(value: &str) -> bool {
 
 /// Builds the compressed, sorted lookup tables embedded by the desktop app.
 ///
+/// `sudachi_sources` are the Sudachi Full lexicon CSVs (the raw
+/// `small_lex.csv`, `core_lex.csv` and `notcore_lex.csv`, or one
+/// `sudachi-cli dump winfo` file); all share the same column layout.
+///
 /// # Errors
 ///
-/// Returns an error when either source cannot be parsed or an output cannot be written.
+/// Returns an error when a source cannot be parsed or an output cannot be written.
 pub fn build_hotword_reading_dictionaries(
-    sudachi_full_winfo: &Path,
+    sudachi_sources: &[PathBuf],
     cmudict: &Path,
     output_directory: &Path,
 ) -> Result<()> {
     fs::create_dir_all(output_directory)
         .with_context(|| format!("failed to create {}", output_directory.display()))?;
-    let (sudachi_english, sudachi_kanji) =
-        collect_sudachi_dictionaries(BufReader::new(fs::File::open(sudachi_full_winfo)?))?;
+    let (sudachi_english, sudachi_kanji) = collect_sudachi_dictionaries(sudachi_sources)?;
     let cmu = collect_cmudict(BufReader::new(fs::File::open(cmudict)?))?;
     write_zstd_tsv(
         &output_directory.join("sudachi-en-readings.tsv.zst"),
-        ranked_sudachi_rows(sudachi_english),
+        ranked_sudachi_rows(sudachi_english, Some(MAX_SUDACHI_ENGLISH_READINGS)),
     )?;
     write_zstd_tsv(
         &output_directory.join("sudachi-kanji-readings.tsv.zst"),
-        ranked_sudachi_rows(sudachi_kanji),
+        ranked_sudachi_rows(sudachi_kanji, None),
     )?;
     write_zstd_tsv(
         &output_directory.join("cmudict-arpabet.tsv.zst"),
@@ -88,19 +92,22 @@ fn collect_sudachi_kanji(reader: impl BufRead) -> Result<SudachiReadings> {
 
 type SudachiReadings = BTreeMap<String, BTreeMap<String, i32>>;
 
-fn collect_sudachi_dictionaries(
-    reader: impl BufRead,
-) -> Result<(SudachiReadings, SudachiReadings)> {
+fn collect_sudachi_dictionaries(sources: &[PathBuf]) -> Result<(SudachiReadings, SudachiReadings)> {
     let mut english = SudachiReadings::new();
     let mut kanji = SudachiReadings::new();
-    visit_sudachi_rows(reader, |surface, reading, cost| {
-        if let Some(key) = normalized_english_key(surface) {
-            insert_sudachi_reading(&mut english, key, reading, cost);
-        }
-        if let Some(key) = normalized_kanji_key(surface) {
-            insert_sudachi_reading(&mut kanji, key, reading, cost);
-        }
-    })?;
+    for source in sources {
+        let file = fs::File::open(source)
+            .with_context(|| format!("failed to open {}", source.display()))?;
+        visit_sudachi_rows(BufReader::new(file), |surface, reading, cost| {
+            if let Some(key) = normalized_english_key(surface) {
+                insert_sudachi_reading(&mut english, key, reading, cost);
+            }
+            if let Some(key) = normalized_kanji_key(surface) {
+                insert_sudachi_reading(&mut kanji, key, reading, cost);
+            }
+        })
+        .with_context(|| format!("failed to read {}", source.display()))?;
+    }
     Ok((english, kanji))
 }
 
@@ -127,18 +134,68 @@ fn visit_sudachi_rows(
         .flexible(true)
         .from_reader(reader);
     for row in rows.records() {
-        let row = row.context("invalid Sudachi winfo CSV row")?;
+        let row = row.context("invalid Sudachi lexicon CSV row")?;
         if row.len() <= 11 {
             continue;
         }
-        let reading = row[11].trim();
-        if !is_kana_reading(reading) {
+        // The header row has no numeric IDs.
+        let (Ok(left_id), Ok(right_id)) = (row[1].parse::<i32>(), row[2].parse::<i32>()) else {
+            continue;
+        };
+        let reading = unescape_sudachi(row[11].trim());
+        if !is_kana_reading(&reading) {
             continue;
         }
-        let cost = row[3].parse::<i32>().unwrap_or(i32::MAX);
-        visitor(&row[0], reading, cost);
+        // Rows with a negative connection ID are reference-only: Sudachi never
+        // tokenizes them and their cost 0 is a placeholder. Their readings stay
+        // candidates (十七 → ジュウシチ) but rank after every real entry instead
+        // of first (上手 → ウエデ ahead of ジョウズ).
+        let cost = if left_id < 0 || right_id < 0 {
+            i32::MAX
+        } else {
+            row[3].parse::<i32>().unwrap_or(i32::MAX)
+        };
+        // The headword keeps the case and width of the written form; the index
+        // form is lowercased for Sudachi's own lookup and fills in when equal.
+        let surface = if row[4].is_empty() { &row[0] } else { &row[4] };
+        visitor(&unescape_sudachi(surface), &reading, cost);
     }
     Ok(())
+}
+
+/// Sudachi source CSVs escape characters such as `,` and `(` as `\uXXXX` or
+/// `\u{X...}`; the compiled dictionary stores the characters themselves.
+fn unescape_sudachi(field: &str) -> Cow<'_, str> {
+    if !field.contains("\\u") {
+        return Cow::Borrowed(field);
+    }
+    let mut output = String::with_capacity(field.len());
+    let mut rest = field;
+    while let Some(index) = rest.find("\\u") {
+        output.push_str(&rest[..index]);
+        let after = &rest[index + 2..];
+        let (hex, consumed) = if let Some(braced) = after.strip_prefix('{') {
+            braced
+                .find('}')
+                .map_or(("", 0), |end| (&braced[..end], end + 2))
+        } else if after.len() >= 4 && after.is_char_boundary(4) {
+            (&after[..4], 4)
+        } else {
+            ("", 0)
+        };
+        match u32::from_str_radix(hex, 16).ok().and_then(char::from_u32) {
+            Some(character) if consumed > 0 => {
+                output.push(character);
+                rest = &after[consumed..];
+            }
+            _ => {
+                output.push_str("\\u");
+                rest = after;
+            }
+        }
+    }
+    output.push_str(rest);
+    Cow::Owned(output)
 }
 
 fn insert_sudachi_reading(dictionary: &mut SudachiReadings, key: String, reading: &str, cost: i32) {
@@ -167,8 +224,11 @@ fn contains_kanji(value: &str) -> bool {
     })
 }
 
-fn ranked_sudachi_rows(rows: SudachiReadings) -> impl Iterator<Item = (String, String)> {
-    rows.into_iter().map(|(key, values)| {
+fn ranked_sudachi_rows(
+    rows: SudachiReadings,
+    limit: Option<usize>,
+) -> impl Iterator<Item = (String, String)> {
+    rows.into_iter().map(move |(key, values)| {
         let mut values = values.into_iter().collect::<Vec<_>>();
         values.sort_by(|(left_reading, left_cost), (right_reading, right_cost)| {
             left_cost
@@ -177,7 +237,7 @@ fn ranked_sudachi_rows(rows: SudachiReadings) -> impl Iterator<Item = (String, S
         });
         let readings = values
             .into_iter()
-            .take(MAX_SUDACHI_READINGS)
+            .take(limit.unwrap_or(usize::MAX))
             .map(|(reading, _)| reading)
             .collect::<Vec<_>>()
             .join(",");
@@ -228,6 +288,30 @@ fn write_zstd_tsv(path: &Path, rows: impl IntoIterator<Item = (String, String)>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kanji_rows_keep_every_reading_in_cost_order_while_english_rows_stay_capped() {
+        let input = [
+            "上手,0,0,9000,上手,名詞,普通名詞,一般,*,*,*,カミテ",
+            "上手,0,0,3000,上手,形状詞,一般,*,*,*,*,ジョウズ",
+            "上手,0,0,8000,上手,名詞,普通名詞,一般,*,*,*,ウワテ",
+            "上手,0,0,9500,上手,名詞,普通名詞,一般,*,*,*,カミデ",
+        ]
+        .join("\n");
+        let kanji = collect_sudachi_kanji(Cursor::new(input)).unwrap();
+
+        assert_eq!(
+            ranked_sudachi_rows(kanji.clone(), None).collect::<Vec<_>>(),
+            vec![(
+                "上手".to_owned(),
+                "ジョウズ,ウワテ,カミテ,カミデ".to_owned()
+            )]
+        );
+        assert_eq!(
+            ranked_sudachi_rows(kanji, Some(MAX_SUDACHI_ENGLISH_READINGS)).collect::<Vec<_>>(),
+            vec![("上手".to_owned(), "ジョウズ,ウワテ,カミテ".to_owned())]
+        );
+    }
     use std::io::{Cursor, Read};
 
     #[test]
@@ -300,7 +384,7 @@ mod tests {
         .unwrap();
         fs::write(&cmu, "cat  K AE1 T\n").unwrap();
 
-        build_hotword_reading_dictionaries(&full, &cmu, directory.path()).unwrap();
+        build_hotword_reading_dictionaries(&[full], &cmu, directory.path()).unwrap();
 
         assert_eq!(
             decode_zstd(&directory.path().join("sudachi-en-readings.tsv.zst")),
@@ -309,6 +393,50 @@ mod tests {
         assert_eq!(
             decode_zstd(&directory.path().join("sudachi-kanji-readings.tsv.zst")),
             "雪崩\tナダレ\n"
+        );
+    }
+
+    #[test]
+    fn raw_source_csvs_merge_with_reference_rows_last_and_without_headers_or_escapes() {
+        let directory = tempfile::tempdir().unwrap();
+        let header = "IndexForm,LeftId,RightId,Cost,Headword,POS1,POS2,POS3,POS4,POS5,POS6,ReadingForm,NormalizedForm\n";
+        let small = directory.path().join("small_lex.csv");
+        let core = directory.path().join("core_lex.csv");
+        let cmu = directory.path().join("cmudict.dict");
+        fs::write(
+            &small,
+            format!(
+                "{header}上手,5142,5142,8019,,名詞,普通名詞,一般,*,*,*,ウワテ,,\n\
+                 上手,5142,5142,3000,,形状詞,一般,*,*,*,*,ジョウズ,,\n\
+                 \\u0028株\\u0029,5146,5146,4000,,名詞,普通名詞,一般,*,*,*,カブ,,\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &core,
+            format!(
+                "{header}上手,-1,-1,0,,名詞,固有名詞,地名,一般,*,*,ウエデ,,\n\
+                 上手,5142,5142,2500,,名詞,普通名詞,一般,*,*,*,ジョウズ,,\n\
+                 & co.\\u002cltd.,5139,5139,15000,,名詞,普通名詞,一般,*,*,*,アンドコー,,\n\
+                 nhk放送,5142,5142,5000,NHK放送,名詞,固有名詞,一般,*,*,*,エヌエイチケイホウソウ,,\n"
+            ),
+        )
+        .unwrap();
+        fs::write(&cmu, "cat  K AE1 T\n").unwrap();
+
+        build_hotword_reading_dictionaries(&[small, core], &cmu, directory.path()).unwrap();
+
+        // The reference-only 地名 row keeps its reading but ranks last despite
+        // its placeholder cost 0; the cheaper duplicate from the second file
+        // ranks ジョウズ first. `(` is `(`, and the headword keeps "NHK".
+        assert_eq!(
+            decode_zstd(&directory.path().join("sudachi-kanji-readings.tsv.zst")),
+            "(株)\tカブ\nNHK放送\tエヌエイチケイホウソウ\n上手\tジョウズ,ウワテ,ウエデ\n"
+        );
+        // An unescaped comma makes the key a non-word, as in the compiled dictionary.
+        assert_eq!(
+            decode_zstd(&directory.path().join("sudachi-en-readings.tsv.zst")),
+            ""
         );
     }
 

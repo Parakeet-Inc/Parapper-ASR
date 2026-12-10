@@ -1,5 +1,5 @@
-import type { RecognizedTextEvent } from "../../lib/types";
 import type { FrontendEvent } from "../frontend-services";
+import type { RecognizedTextEvent } from "../types";
 
 const recognized = (
   id: string,
@@ -37,7 +37,6 @@ const recognized = (
 });
 
 export const frontendPreviewEvents: readonly FrontendEvent[] = [
-  { type: "recognitionStatusChanged", payload: "listening" },
   {
     type: "recognizedTextReceived",
     payload: recognized("turn-1-interim-1", "音声", 1, false),

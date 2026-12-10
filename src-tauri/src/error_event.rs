@@ -5,6 +5,9 @@ use tauri::{AppHandle, Emitter};
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ParapperErrorType {
     AudioInput,
+    MicrophoneUnavailable,
+    MicrophonePermissionDenied,
+    MicrophonePermissionSettings,
     Resampler,
     Vad,
     Asr,

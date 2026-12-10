@@ -1,5 +1,5 @@
-import { sameRecognitionTurn } from "../../lib/recognition-source";
-import type { TranslationTextEvent } from "../../lib/types";
+import { sameRecognitionTurn } from "./recognition-source";
+import type { TranslationTextEvent } from "../types";
 
 export const upsertTranslatedText = (
   texts: TranslationTextEvent[],

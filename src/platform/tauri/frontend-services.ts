@@ -19,7 +19,7 @@ import type {
   SpeechRequestEvent,
   TranslationTextEvent,
   VadStateEvent,
-} from "../../lib/types";
+} from "../../application/types";
 
 type InvokeFn = <T>(
   command: string,
@@ -128,6 +128,42 @@ export const createTauriFrontendServices = (
   const playAudio = createAudioPlayer();
 
   return {
+    lanCaptionSender: isAndroid()
+      ? {
+          scanAndConnect: (name, color, scannerPrompt) =>
+            dependencies.invoke("scan_lan_caption_offer", {
+              name,
+              color,
+              scannerPrompt,
+            }),
+          connected: () => dependencies.invoke("lan_caption_sender_connected"),
+          updateProfile: ({ name, color }) =>
+            dependencies.invoke("update_lan_caption_profile", { name, color }),
+          disconnect: () =>
+            dependencies.invoke("disconnect_lan_caption_sender"),
+          subscribe: (listener) =>
+            dependencies.listen<boolean>(
+              "parapper://lan-caption-sender",
+              ({ payload }) => listener(payload),
+            ),
+        }
+      : undefined,
+    lanCaptionReceiver: {
+      start: (profileId, bindIp, browserUrl) =>
+        dependencies.invoke("start_lan_caption_receiver", {
+          profileId,
+          bindIp,
+          browserUrl,
+        }),
+      stop: (profileId) =>
+        dependencies.invoke("stop_lan_caption_receiver", { profileId }),
+      status: (profileId) =>
+        dependencies.invoke("lan_caption_receiver_status", { profileId }),
+      subscribe: (listener) =>
+        dependencies.listen<
+          import("../../application/frontend-services").LanCaptionReceiverState
+        >("parapper://lan-caption-state", ({ payload }) => listener(payload)),
+    },
     config: {
       load: () => dependencies.invoke("get_config"),
       save: (config) => dependencies.invoke("save_config", { config }),
@@ -137,6 +173,8 @@ export const createTauriFrontendServices = (
       status: () => dependencies.invoke("get_recognition_status"),
       start: () => dependencies.invoke("start_recognition"),
       stop: () => dependencies.invoke("stop_recognition"),
+      openMicrophonePermissionSettings: () =>
+        dependencies.invoke("open_microphone_permission_settings"),
     },
     events: {
       subscribe: (listener) =>
@@ -230,17 +268,24 @@ export const createTauriFrontendServices = (
 const nativeConnectionsAvailable = () => {
   const platform = navigator.platform.toLowerCase();
   const userAgent = navigator.userAgent.toLowerCase();
-  return !platform.includes("mac") && !userAgent.includes("mac os x");
+  return (
+    !platform.includes("mac") && !userAgent.includes("mac os x") && !isAndroid()
+  );
 };
 
+const isAndroid = () =>
+  import.meta.env.TAURI_ENV_PLATFORM === "android" ||
+  /Android/i.test(navigator.userAgent);
+
 export const desktopCapabilities = (): FrontendCapabilities => ({
+  mobile: isAndroid(),
   localAudioDevices: true,
   outputAudioDevices: true,
   modelManagement: true,
-  systemAudioPermission: true,
+  systemAudioPermission: !isAndroid(),
   externalConnectionProbe: nativeConnectionsAvailable(),
-  fileExport: true,
+  fileExport: !isAndroid(),
   recognitionControl: true,
   speechControl: nativeConnectionsAvailable(),
-  localTranslationServer: true,
+  localTranslationServer: !isAndroid(),
 });

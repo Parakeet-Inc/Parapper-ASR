@@ -6,7 +6,8 @@ use std::{
 
 use anyhow::{Result, anyhow};
 use parapper_models::asr::{
-    AsrEngine, AsrLanguage, AsrModel, AsrStreamConfig, AsrTranscript, StreamingSessionId,
+    AsrEngine, AsrLanguage, AsrModel, AsrModelConfig, AsrStreamConfig, AsrTranscript,
+    StreamingSessionId,
 };
 
 use super::{AsrExecutionRuntime, AsrModelRegistry};
@@ -22,7 +23,7 @@ use crate::{
 };
 
 const NEMOTRON_CHUNK_SAMPLES: usize = 2_560;
-const NEMOTRON_MODEL: AsrModel = AsrModel::Nemotron3_5AsrStreaming0_6B160MsInt8;
+const NEMOTRON_MODEL: AsrModel = AsrModel::Nemotron3_5AsrStreaming0_6BInt8;
 
 #[derive(Default)]
 struct Calls {
@@ -77,6 +78,54 @@ impl AsrEngine for RecordingEngine {
 
     fn cancel_stream(&mut self, session: StreamingSessionId) {
         self.calls.lock().unwrap().cancelled.push(session);
+    }
+}
+
+#[test]
+fn same_nemotron_model_with_two_latencies_uses_two_sessions_for_interim_requests() {
+    let mut registry = AsrModelRegistry::default();
+    let model_configs = [80, 560].map(|ms| AsrModelConfig::nemotron(NEMOTRON_MODEL, ms).unwrap());
+    let calls = model_configs.map(|model_config| {
+        let calls = Arc::new(Mutex::new(Calls::default()));
+        registry
+            .insert(
+                model_config,
+                Box::new(RecordingEngine {
+                    calls: calls.clone(),
+                    transcript: AsrTranscript::from_text(format!(
+                        "{} ms",
+                        model_config.latency_ms().unwrap()
+                    )),
+                }),
+            )
+            .unwrap();
+        calls
+    });
+    assert!(registry.contains(model_configs[0]));
+    assert!(registry.contains(model_configs[1]));
+    assert!(!registry.contains(AsrModelConfig::with_default_params(NEMOTRON_MODEL)));
+    let mut runtime = AsrExecutionRuntime::new(registry);
+    let config = asr_config(AsrModel::ReazonSpeechK2V2, false);
+
+    for (i, (model_config, expected)) in model_configs
+        .into_iter()
+        .zip(["80 ms", "560 ms"])
+        .enumerate()
+    {
+        let mut request = nemotron_interim_request(
+            u64::try_from(i).unwrap() + 1,
+            0..NEMOTRON_CHUNK_SAMPLES as u64,
+            1.0,
+        );
+        request.route = RecognitionRoute::from_model_config(model_config);
+        let transcript = runtime.execute(&config, &request).unwrap();
+        assert_eq!(transcript.text, expected);
+    }
+    drop(runtime);
+    for calls in calls {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.starts, [StreamingSessionId::new(1, Some(1))]);
+        assert_eq!(calls.cancelled, calls.starts);
     }
 }
 
@@ -242,7 +291,7 @@ fn offline_request_shifts_model_timestamps_by_inserted_leading_padding() {
     let mut models = AsrModelRegistry::default();
     models
         .insert(
-            AsrModel::ReazonSpeechK2V2,
+            AsrModelConfig::with_default_params(AsrModel::ReazonSpeechK2V2),
             Box::new(RecordingEngine {
                 calls: calls.clone(),
                 transcript: AsrTranscript::from_parts(
@@ -280,9 +329,17 @@ fn model_registry_rejects_replacing_an_already_registered_live_model() {
         transcript: AsrTranscript::from_text("second"),
     };
 
-    models.insert(NEMOTRON_MODEL, Box::new(first)).unwrap();
+    models
+        .insert(
+            AsrModelConfig::with_default_params(NEMOTRON_MODEL),
+            Box::new(first),
+        )
+        .unwrap();
     let error = models
-        .insert(NEMOTRON_MODEL, Box::new(second))
+        .insert(
+            AsrModelConfig::with_default_params(NEMOTRON_MODEL),
+            Box::new(second),
+        )
         .expect_err("a live model must not be silently replaced");
 
     assert!(error.to_string().contains("already registered"));
@@ -312,7 +369,7 @@ fn streaming_runtime(failures: VecDeque<String>) -> (AsrExecutionRuntime, Arc<Mu
     let mut models = AsrModelRegistry::default();
     models
         .insert(
-            NEMOTRON_MODEL,
+            AsrModelConfig::with_default_params(NEMOTRON_MODEL),
             Box::new(RecordingEngine {
                 calls: calls.clone(),
                 transcript: AsrTranscript::from_text("interim"),
@@ -351,7 +408,7 @@ fn padded_interim_request() -> AsrRequest {
         source_audio: vec![0.0; 32_000],
         source_vad_results: vec![vad(true), vad(true), vad(false), vad(true)],
         close_reason: Some(SegmentCloseReason::InterimResultSilenceReached),
-        queued_at: std::time::Instant::now(),
+        queued_at: web_time::Instant::now(),
         created_at_frame: VadFrameIndex(1),
     }
 }
@@ -376,7 +433,7 @@ fn nemotron_interim_request(request_id: u64, range: Range<u64>, sample: f32) -> 
         source_audio: vec![sample; len],
         source_vad_results: vec![vad(true)],
         close_reason: Some(SegmentCloseReason::InterimChunkReached),
-        queued_at: std::time::Instant::now(),
+        queued_at: web_time::Instant::now(),
         created_at_frame: VadFrameIndex(request_id),
     }
 }
@@ -400,7 +457,7 @@ fn nemotron_completion_request(request_id: u64, range: Range<u64>) -> AsrRequest
         source_audio: vec![1.0; len],
         source_vad_results: vec![vad(true), vad(false)],
         close_reason: Some(SegmentCloseReason::EndSilenceReached),
-        queued_at: std::time::Instant::now(),
+        queued_at: web_time::Instant::now(),
         created_at_frame: VadFrameIndex(request_id),
     }
 }
@@ -500,7 +557,7 @@ fn ordinary_asr_normalizes_each_vad_td_unit_as_a_whole_including_interim() {
     let mut models = AsrModelRegistry::default();
     models
         .insert(
-            AsrModel::ReazonSpeechK2V2,
+            AsrModelConfig::with_default_params(AsrModel::ReazonSpeechK2V2),
             Box::new(RecordingEngine {
                 calls: calls.clone(),
                 transcript: AsrTranscript::from_text("recognized"),
@@ -536,7 +593,7 @@ fn explicit_stream_finish_flushes_real_sub_80ms_tail_and_keeps_bootstrap_timesta
     let mut models = AsrModelRegistry::default();
     models
         .insert(
-            NEMOTRON_MODEL,
+            AsrModelConfig::with_default_params(NEMOTRON_MODEL),
             Box::new(RecordingEngine {
                 calls: calls.clone(),
                 transcript: AsrTranscript::from_parts(

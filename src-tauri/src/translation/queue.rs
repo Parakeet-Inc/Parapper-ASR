@@ -128,6 +128,7 @@ mod tests {
             source_recognition_id: id.to_string(),
             source_meta,
             source_asr_model: AsrModel::ReazonSpeechK2V2,
+            source_asr_model_id: "reazonspeech_k2_v2".to_owned(),
             source_language: AsrLanguage::Japanese,
             source_text: id.to_string(),
             source_detected_language: None,

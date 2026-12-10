@@ -1,3 +1,5 @@
+use parapper_models::asr::AsrModelConfig;
+
 use std::{fs, path::Path};
 
 use anyhow::{Context, Result, bail};
@@ -148,7 +150,7 @@ fn built_in_config_presets() -> Vec<ConfigPreset> {
 
 fn caption_config(language: TranslationLanguage, mode: CaptionPreset) -> ParapperConfig {
     let model = match language {
-        TranslationLanguage::Ja => AsrModel::ReazonSpeechK2V2,
+        TranslationLanguage::Ja => AsrModel::KanariaJaLocal,
         TranslationLanguage::En => AsrModel::NemoParakeetTdt0_6BV2Int8,
     };
     let lightweight = matches!(mode, CaptionPreset::Lightweight);
@@ -169,13 +171,15 @@ fn caption_config(language: TranslationLanguage, mode: CaptionPreset) -> Parappe
     } else {
         AsrMode::Fast
     };
-    config.asr.interim_model = if matches!(mode, CaptionPreset::Streaming) {
-        Some(match language {
-            TranslationLanguage::Ja => AsrModel::Nemotron3_5AsrStreaming0_6B560MsInt8,
-            TranslationLanguage::En => AsrModel::NemotronSpeechStreamingEn0_6B560MsInt8,
-        })
-    } else {
-        None
+    config.asr.interim_model = match (language, mode) {
+        (TranslationLanguage::Ja, CaptionPreset::Lightweight) => None,
+        (TranslationLanguage::Ja, _) => Some(AsrModelConfig::with_default_params(
+            AsrModel::NemotronJaLocal,
+        )),
+        (TranslationLanguage::En, CaptionPreset::Streaming) => {
+            AsrModelConfig::nemotron(AsrModel::NemotronSpeechStreamingEn0_6BInt8, 560)
+        }
+        (TranslationLanguage::En, _) => None,
     };
     config.turn.detector = TurnDetector::Morph;
     config.turn.interim_result_enabled = !lightweight;
@@ -195,9 +199,9 @@ fn caption_config(language: TranslationLanguage, mode: CaptionPreset) -> Parappe
                 language.as_code(),
                 language.other().as_code()
             ),
-            source_asr_model: Some(model),
+            input_source: crate::config::MappingInput::All,
             backend: TranslationBackend::Local,
-            local_model: LocalTranslationModel::Lfm2Q4,
+            local_model: LocalTranslationModel::CatTranslate0_8BQ4KQuant,
             source_lang: language,
             target_lang: language.other(),
         }]
@@ -211,31 +215,31 @@ fn caption_config(language: TranslationLanguage, mode: CaptionPreset) -> Parappe
 #[cfg(test)]
 mod tests {
     #[test]
-    fn first_launch_offers_both_languages_with_japanese_only_accurate_captions() {
+    fn onboarding_presets_use_kanaria_tuned_nemotron_and_cat_translate() {
         use crate::config::{AsrMode, TranslationBackend, TranslationLanguage, TurnDetector};
 
         let presets = load_config_presets(std::path::Path::new("missing-presets.json")).unwrap();
         let cases = [
             (
                 &[
-                    (0, "日本語 軽量"),
-                    (1, "日本語 高精度字幕"),
-                    (2, "日本語 ストリーミング字幕"),
-                    (3, "日本語 → 英語 翻訳字幕"),
+                    (0, "日本語 軽量", None),
+                    (1, "日本語 高精度字幕", Some(320)),
+                    (2, "日本語 ストリーミング字幕", Some(320)),
+                    (3, "日本語 → 英語 翻訳字幕", Some(320)),
                 ][..],
-                AsrModel::ReazonSpeechK2V2,
-                AsrModel::Nemotron3_5AsrStreaming0_6B560MsInt8,
+                AsrModel::KanariaJaLocal,
+                AsrModel::NemotronJaLocal,
                 TranslationLanguage::Ja,
                 AsrMode::Accurate,
             ),
             (
                 &[
-                    (0, "English · Lightweight"),
-                    (2, "English · Streaming captions"),
-                    (3, "English → Japanese · Translated captions"),
+                    (0, "English · Lightweight", None),
+                    (2, "English · Streaming captions", Some(560)),
+                    (3, "English → Japanese · Translated captions", None),
                 ][..],
                 AsrModel::NemoParakeetTdt0_6BV2Int8,
-                AsrModel::NemotronSpeechStreamingEn0_6B560MsInt8,
+                AsrModel::NemotronSpeechStreamingEn0_6BInt8,
                 TranslationLanguage::En,
                 AsrMode::Fast,
             ),
@@ -244,11 +248,11 @@ mod tests {
             presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
             cases
                 .iter()
-                .flat_map(|(names, ..)| names.iter().map(|(_, name)| *name))
+                .flat_map(|(names, ..)| names.iter().map(|(_, name, _)| *name))
                 .collect::<Vec<_>>()
         );
         for (names, model, streaming_model, source_lang, accurate_mode) in cases {
-            for &(index, name) in names {
+            for &(index, name, expected_latency) in names {
                 let preset = presets.iter().find(|p| p.name == name).unwrap();
                 let config = &preset.config;
                 assert!(preset.built_in);
@@ -270,13 +274,16 @@ mod tests {
                     !config.streaming_recognition.enabled,
                     "{name}: no network server needed"
                 );
+                let mut models = vec![model];
+                models.extend(expected_latency.map(|_| streaming_model));
+                assert_eq!(config.required_asr_models(), models);
                 assert_eq!(
-                    config.required_asr_models(),
-                    if index == 2 {
-                        vec![model, streaming_model]
-                    } else {
-                        vec![model]
-                    }
+                    config
+                        .asr
+                        .interim_model
+                        .map(|interim| (interim.model, interim.latency_ms().unwrap())),
+                    expected_latency.map(|ms| (streaming_model, ms)),
+                    "{name}: interim model and latency",
                 );
                 assert_eq!(config.turn.detector, TurnDetector::Morph);
                 assert_eq!(config.turn.rerecognize_full_on_complete, index != 0);
@@ -298,9 +305,9 @@ mod tests {
                             source_lang.as_code(),
                             source_lang.other().as_code()
                         ),
-                        source_asr_model: Some(model),
+                        input_source: crate::config::MappingInput::All,
                         backend: TranslationBackend::Local,
-                        local_model: crate::config::LocalTranslationModel::Lfm2Q4,
+                        local_model: crate::config::LocalTranslationModel::CatTranslate0_8BQ4KQuant,
                         source_lang,
                         target_lang: source_lang.other(),
                     }]

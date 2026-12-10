@@ -21,7 +21,7 @@
 | `connect/` | YNC、OSCQuery、registry、test server などの外部 I/O client | `delivery`, `translation`, `synthesis`, `commands` から利用 | 業務ルール、キュー方針 |
 | `model/` | モデル catalog、モデル path、install/download status | `config`, `commands`, `recognition`, `synthesis` | 実行中 pipeline state |
 | `config.rs` | 永続化設定と正規化 | `commands` 経由で UI と接続 | runtime worker |
-| `state.rs` | アプリ全体の実行状態と start/stop wiring | `recognition`, `model`, `synthesis` prewarm | UI rendering |
+| `state/` | アプリ全体の実行状態と start/stop wiring | `recognition`, `model`, `synthesis` prewarm | UI rendering |
 
 依存方向はおおむね左から右に保ちます。
 
@@ -47,9 +47,9 @@ commands/state
 
 ```text
 start_recognition command
-  -> state.rs
+  -> state/
   -> recognition::RunningRecognitionInput
-     -> audio/input.rs が PCM を取得し、リサンプル/デノイズ済み chunk を返す
+     -> audio/input/ が PCM を取得し、リサンプル/デノイズ済み chunk を返す
      -> AudioInputProcessor
      -> VadEngine
      -> RecognitionDriver
@@ -96,7 +96,7 @@ translation::submit_recognized_text
 ```
 
 OpenAI互換/ゆかコネNEOから受けるローカル翻訳listenerは、独立した
-`translation/http_server.rs`に閉じています。
+`translation/http_server/`に閉じています。
 
 重要な方針:
 
@@ -155,8 +155,8 @@ YNC plugin の port discovery は `HKCU\Software\YukarinetteConnectorNeo\TransSe
 | 関心ごと | 推奨するテスト場所 |
 | --- | --- |
 | Segment / Turn / transcription の挙動 | `parapper-stt-engine/src/core_regression_tests` |
-| recognition host adapter | `recognition/tests`, `recognition/{asr_worker,input,output_sink}.rs` |
-| Delivery mapping/timing | `delivery/tests.rs` |
+| recognition host adapter | `recognition/tests`, `recognition/{asr_worker,input}/`, `recognition/output_sink.rs` |
+| Delivery mapping/timing | `delivery/tests/` |
 | 翻訳キュー / stale policy | `translation/queue.rs` tests, `pipeline_tests.rs` |
 | YNC request/response payload | mock HTTP server を使う `connect/ync/tests.rs` |
 | 読み上げキュー / 順序 / local TTS | `synthesis/{queue,local}.rs` tests |

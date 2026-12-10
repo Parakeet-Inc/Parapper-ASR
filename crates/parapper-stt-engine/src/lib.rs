@@ -16,7 +16,10 @@ mod source;
 pub mod transcription;
 pub mod turn;
 
-pub use asr::{AsrExecutionRuntime, AsrModelRegistry, AsrStreamingLifecycleError};
+pub use asr::{
+    AsrExecutionRuntime, AsrModelRegistry, AsrStreamingLifecycleError,
+    is_nemotron_streaming_interim_request,
+};
 pub use config::{
     SttAsrConfig, SttEngineConfig, SttRuntimeParameters, SttSegmentationConfig, SttTurnConfig,
 };
@@ -36,9 +39,11 @@ pub use segmentation::{
     SegmentBuilderEvent, SegmentCloseReason, VadResult,
 };
 pub use session::{RecognitionSession, RuntimeIo};
-pub use source::{SourceId, SourceIdentitySnapshot, SourceSessionKey};
+pub use source::{SourceId, SourceIdentitySnapshot, SourceSessionKey, SttProfileDisplayColor};
 
-pub use parapper_models::asr::{AsrLanguage, AsrModel, AsrTranscript, SAMPLE_RATE_HZ};
+pub use parapper_models::asr::{
+    AsrLanguage, AsrModel, AsrModelConfig, AsrTranscript, SAMPLE_RATE_HZ,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

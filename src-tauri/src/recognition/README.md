@@ -26,14 +26,14 @@ RunningRecognitionInput (desktop lifecycle / queue)
 - blocking sleep、shutdown deadline、worker join
 - `parapper-stt-server`へ`AppState`を接続するbackend adapter
 
-## Flat module layout
+## Module layout
 
-desktop adapterは責務の境界がファイル名から読めるように、階層shimを置かず
-`recognition`直下へ配置する。
+desktop adapterは`recognition`直下に責務ごとのモジュールを持つ。
+`input/`と`asr_worker/`には各専用の処理とテストを置く。
 
-- `input.rs` / `input_source.rs`: 入力workerと入力source/channel
+- `input/` / `input_source.rs`: 入力workerと入力source/channel
 - `session.rs` / `driver.rs`: engine portの構築とdesktop lifecycle
-- `model_factory.rs` / `asr_worker.rs`: ASR・SLI model構築とASR worker
+- `model_factory.rs` / `asr_worker/`: ASR・SLI model構築とASR worker
 - `language_adapter.rs` / `turn_adapter.rs`: SLI warning、Namo、Morph adapter
 - `events.rs` / `output_sink.rs`: Tauri eventとdesktop/WebSocket出力
 - `streaming.rs`: `parapper-stt-server`を`AppState`へ接続するserver adapter

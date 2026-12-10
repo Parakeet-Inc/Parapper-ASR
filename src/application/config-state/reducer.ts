@@ -1,4 +1,4 @@
-import type { ParapperConfig } from "../../lib/types";
+import type { ParapperConfig } from "../types";
 
 export type ConfigState = {
   current: ParapperConfig | null;

@@ -1,4 +1,4 @@
-use parapper_models::asr::{AsrLanguage, AsrModel};
+use parapper_models::asr::{AsrLanguage, AsrModel, AsrModelConfig};
 
 use crate::{
     NamoTurnDetectorModel, SttEngineConfig,
@@ -14,7 +14,7 @@ const NORMALIZED_ASR_INPUT_PEAK: f32 = 0.95;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecognitionRoute {
     pub language: AsrLanguage,
-    pub model: AsrModel,
+    model_config: AsrModelConfig,
     pub turn_detector_model: NamoTurnDetectorModel,
 }
 
@@ -26,24 +26,40 @@ pub struct RecognitionRouteSelection {
 impl RecognitionRoute {
     #[must_use]
     pub fn from_language(language: AsrLanguage) -> Self {
-        let model = AsrModel::default_for_language(language);
-        let turn_detector_model = NamoTurnDetectorModel::for_asr_language(language);
         Self {
             language,
-            model,
-            turn_detector_model,
+            model_config: AsrModelConfig::with_default_params(AsrModel::default_for_language(
+                language,
+            )),
+            turn_detector_model: NamoTurnDetectorModel::for_asr_language(language),
+        }
+    }
+
+    /// Constructs a route using the model's default recognition parameters.
+    #[must_use]
+    pub fn from_model(model: AsrModel) -> Self {
+        Self::from_model_config(AsrModelConfig::with_default_params(model))
+    }
+
+    #[must_use]
+    pub fn from_model_config(model_config: AsrModelConfig) -> Self {
+        let model = model_config.model;
+        let language = model.language();
+        Self {
+            language,
+            model_config,
+            turn_detector_model: NamoTurnDetectorModel::for_asr_language(language),
         }
     }
 
     #[must_use]
-    pub fn from_model(model: AsrModel) -> Self {
-        let language = model.language();
-        let turn_detector_model = NamoTurnDetectorModel::for_asr_language(language);
-        Self {
-            language,
-            model,
-            turn_detector_model,
-        }
+    pub const fn model(self) -> AsrModel {
+        self.model_config.model
+    }
+
+    #[must_use]
+    pub const fn model_config(self) -> AsrModelConfig {
+        self.model_config
     }
 
     #[must_use]
@@ -62,7 +78,10 @@ pub fn configured_split_route(
     kind: AsrTaskKind,
 ) -> Option<RecognitionRoute> {
     match kind {
-        AsrTaskKind::InterimDisplay => config.asr.interim_model.map(RecognitionRoute::from_model),
+        AsrTaskKind::InterimDisplay => config
+            .asr
+            .interim_model
+            .map(RecognitionRoute::from_model_config),
         AsrTaskKind::CompletionCheck | AsrTaskKind::Rerecognition => None,
     }
 }
@@ -96,9 +115,9 @@ pub fn route_for_detected_language(
     }
     let language_code = canonical_language_code(language_code);
     let preferred_route = RecognitionRoute::preferred_for_detected_language_code(&language_code);
-    if config.asr.enabled_models.contains(&preferred_route.model)
+    if config.asr.enabled_models.contains(&preferred_route.model())
         && preferred_route
-            .model
+            .model()
             .supported_language_codes()
             .contains(&language_code.as_str())
     {
@@ -283,7 +302,7 @@ fn usable_current_route(
     kind: AsrTaskKind,
 ) -> Option<RecognitionRoute> {
     let current_route = current_route?;
-    if kind != AsrTaskKind::InterimDisplay && current_route.model.is_interim_only() {
+    if kind != AsrTaskKind::InterimDisplay && current_route.model().is_interim_only() {
         return None;
     }
     Some(current_route)
@@ -313,7 +332,7 @@ mod routing_tests {
         ];
 
         assert_eq!(
-            route_for_detected_language(&config, "en_US").map(|route| route.model),
+            route_for_detected_language(&config, "en_US").map(RecognitionRoute::model),
             Some(AsrModel::NemoParakeetTdt0_6BV2Int8)
         );
     }

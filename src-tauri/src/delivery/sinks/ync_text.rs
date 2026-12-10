@@ -38,7 +38,11 @@ impl RecognizedTextSink for YncTextSink {
         {
             return;
         }
-        enqueue_recognized_text_for_ync_text(ctx, output);
+        if let Some(request) = text_delivery_request(ctx, output)
+            && let Err(err) = text_delivery_queue().send(request)
+        {
+            log::warn!("Failed to queue YNC text input request: {err}");
+        }
     }
 }
 
@@ -49,25 +53,34 @@ struct TextDeliveryRequest {
     text: String,
     text_id: String,
     is_final: bool,
+    source_session: SourceSessionKey,
 }
 
-fn enqueue_recognized_text_for_ync_text(ctx: &DispatchContext<'_>, output: &RecognizedTextOutput) {
+fn text_delivery_request(
+    ctx: &DispatchContext<'_>,
+    output: &RecognizedTextOutput,
+) -> Option<TextDeliveryRequest> {
+    if !should_send_to_neo(ctx.config, ctx.is_final_for_ync_delivery) {
+        return None;
+    }
     let source = output.meta.source();
+    let source_session = source.source_session_key();
     let text_id = {
         let mut cache = TEXT_ID_SESSION_CACHE
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
             .expect("YNC text id cache lock poisoned");
-        text_id_for_turn(&mut cache, source.source_session_key(), source.turn_id)
+        text_id_for_turn(&mut cache, source_session.clone(), source.turn_id)
     };
-    enqueue_text_to_neo_if_needed(
-        ctx.handle,
-        ctx.config,
-        ctx.take_vrchat_mute_check(),
-        output.text.clone(),
+    Some(TextDeliveryRequest {
+        handle: ctx.handle.clone(),
+        config: ctx.config.clone(),
+        mute_check: ctx.take_vrchat_mute_check(),
+        text: output.text.clone(),
         text_id,
-        ctx.is_final_for_ync_delivery,
-    );
+        is_final: ctx.is_final_for_ync_delivery,
+        source_session,
+    })
 }
 
 fn text_id_for_turn(
@@ -81,31 +94,6 @@ fn text_id_for_turn(
         .entry(session)
         .or_insert_with(|| Uuid::new_v4().to_string());
     format!("{session_uuid}-{turn_id}")
-}
-
-pub(crate) fn enqueue_text_to_neo_if_needed(
-    handle: &AppHandle,
-    config: &ParapperConfig,
-    mute_check: Option<JoinHandle<bool>>,
-    text: String,
-    text_id: String,
-    is_final: bool,
-) {
-    if !should_send_to_neo(config, is_final) {
-        return;
-    }
-
-    let request = TextDeliveryRequest {
-        handle: handle.clone(),
-        config: config.clone(),
-        mute_check,
-        text,
-        text_id,
-        is_final,
-    };
-    if let Err(err) = text_delivery_queue().send(request) {
-        log::warn!("Failed to queue YNC text input request: {err}");
-    }
 }
 
 fn text_delivery_queue() -> &'static mpsc::Sender<TextDeliveryRequest> {
@@ -127,7 +115,13 @@ fn run_text_delivery_queue(receiver: &mpsc::Receiver<TextDeliveryRequest>) {
         let selected: HashSet<usize> = {
             let items = requests
                 .iter()
-                .map(|request| (request.text_id.as_str(), request.is_final))
+                .map(|request| {
+                    (
+                        &request.source_session,
+                        request.text_id.as_str(),
+                        request.is_final,
+                    )
+                })
                 .collect::<Vec<_>>();
             select_indices_to_send(&items).into_iter().collect()
         };
@@ -153,30 +147,28 @@ fn drain_text_delivery_requests(
     requests
 }
 
-/// Select which drained requests to send, preserving arrival order and the YNC spec
-/// guarantee that every textID eventually receives a `fixedText: true` message.
-///
-/// The newest request (last element) is always kept last, and any earlier requests
-/// sharing its textID are dropped because it supersedes them. For every other textID,
-/// only the last `is_final` request is kept so a superseded turn still gets finalized.
-fn select_indices_to_send(items: &[(&str, bool)]) -> Vec<usize> {
-    let Some(newest_index) = items.len().checked_sub(1) else {
-        return Vec::new();
-    };
-    let newest_id = items[newest_index].0;
-
-    let mut last_final_for_id: HashMap<&str, usize> = HashMap::new();
-    for (index, (text_id, is_final)) in items[..newest_index].iter().enumerate() {
-        if *is_final && *text_id != newest_id {
-            last_final_for_id.insert(*text_id, index);
+/// Keep the newest eligible update per input session and the last final per
+/// text ID, in arrival order. Within the batch a final supersedes all interims
+/// for its ID, including any delayed interim that arrived after it.
+fn select_indices_to_send<S: std::hash::Hash + Eq>(items: &[(S, &str, bool)]) -> Vec<usize> {
+    let last_final_for_id: HashMap<_, _> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (_, id, is_final))| is_final.then_some((*id, index)))
+        .collect();
+    let mut seen_sources = HashSet::new();
+    let mut selected = Vec::new();
+    for (index, (source, id, _)) in items.iter().enumerate().rev() {
+        if let Some(&final_index) = last_final_for_id.get(id) {
+            if index == final_index {
+                seen_sources.insert(source);
+                selected.push(index);
+            }
+        } else if seen_sources.insert(source) {
+            selected.push(index);
         }
     }
-
-    let kept: HashSet<usize> = last_final_for_id.into_values().collect();
-    let mut selected: Vec<usize> = (0..newest_index)
-        .filter(|index| kept.contains(index))
-        .collect();
-    selected.push(newest_index);
+    selected.reverse();
     selected
 }
 
@@ -205,6 +197,7 @@ fn send_text_to_neo_if_needed(
         text,
         text_id,
         is_final,
+        ..
     } = request;
     let vrchat_muted = config.vrc.osc_micmute
         && ParapperConfig::vrc_osc_supported()
@@ -321,36 +314,161 @@ mod tests {
         assert_ne!(prefix_one, prefix_two);
     }
 
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn batched_neo_posts_keep_each_inputs_latest_interim_and_close_earlier_turns() {
+        use super::{DispatchContext, run_text_delivery_queue, text_delivery_request};
+        use crate::{
+            config::{AsrLanguage, AsrModel, ParapperConfig},
+            connect::test_support::{MockHttpServer, json_response},
+            delivery::{RecognitionSourceMeta, RecognizedTextMeta, RecognizedTextOutput},
+        };
+        use parapper_stt_engine::SourceIdentitySnapshot;
+        use serde_json::{Value, json};
+        use std::{sync::mpsc, time::Duration};
+
+        let server =
+            MockHttpServer::start_until_idle(Duration::from_secs(1), |_, _| json_response("{}"));
+        let builder = tauri::Builder::default();
+        #[cfg(any(windows, target_os = "linux"))]
+        let builder = builder.any_thread();
+        let app = builder
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("test app should build");
+        let mut config = ParapperConfig::default();
+        config.neo.http_enabled = true;
+        config.neo.http_port = server.port();
+        let route = config.legacy_delivery_route();
+        let (tx, rx) = mpsc::channel();
+        let mut ids = HashMap::new();
+        // Simulate pending recognized outputs at the delivery boundary. Queue
+        // before starting the production worker so the first drain sees all of them.
+        for (index, (input, turn, text, is_final)) in [
+            ("a", 1, "A draft", false),
+            ("b", 1, "B draft", false),
+            ("a", 1, "", true),
+            ("b", 1, "B final", true),
+            ("b", 2, "B next draft", false),
+            ("a", 2, "A next draft", false),
+            ("b", 2, "B next latest", false),
+            ("a", 2, "A next latest", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut identity = SourceIdentitySnapshot::legacy_single_source();
+            identity.source_id = format!("neo-batched-{input}").into();
+            let output = RecognizedTextOutput::new(
+                Vec::new(),
+                text.into(),
+                parapper_stt_engine::AsrModelConfig::with_default_params(
+                    AsrModel::ReazonSpeechK2V2,
+                ),
+                AsrLanguage::Japanese,
+                None,
+                RecognizedTextMeta::replace_turn(
+                    "display-id".into(),
+                    RecognitionSourceMeta {
+                        identity,
+                        turn_session_id: 506,
+                        turn_id: turn,
+                        turn_revision: 0,
+                        output_sequence: u64::try_from(index).unwrap() + 1,
+                        segment_id: turn,
+                        previous_segment_id: None,
+                    },
+                    is_final,
+                ),
+                0,
+            );
+            let metadata = super::super::DispatchMetadata {
+                recognized_text_id: &output.meta.id,
+                recognized_at_millis: 0,
+                audio_seconds: 0.,
+                elapsed_millis: 0,
+                is_final_for_ync_delivery: is_final,
+            };
+            let ctx =
+                DispatchContext::from_metadata(app.handle(), &config, &route, &metadata, None);
+            let request = text_delivery_request(&ctx, &output).unwrap();
+            let id = ids
+                .entry((input, turn))
+                .or_insert_with(|| request.text_id.clone());
+            assert_eq!(&request.text_id, id);
+            tx.send(request).unwrap();
+        }
+        drop(tx);
+        run_text_delivery_queue(&rx);
+
+        let parse = |raw: String| {
+            assert!(raw.starts_with("POST /api/input HTTP/1.1\r\n"));
+            let (_, body) = raw.split_once("\r\n\r\n").unwrap();
+            serde_json::from_str::<Value>(body).unwrap()
+        };
+        let mut received = vec![parse(server.recv_request())];
+        while let Some(raw) = server.try_recv_request(Duration::from_secs(2)) {
+            received.push(parse(raw));
+        }
+        server.join();
+        assert_ne!(ids[&("a", 2)], ids[&("b", 2)]);
+        assert_eq!(
+            received,
+            vec![
+                json!({"Text": "", "fixedText": true, "textID": ids[&("a", 1)]}),
+                json!({"Text": "B final", "fixedText": true, "textID": ids[&("b", 1)]}),
+                json!({"Text": "B next latest", "fixedText": false, "textID": ids[&("b", 2)]}),
+                json!({"Text": "A next latest", "fixedText": false, "textID": ids[&("a", 2)]}),
+            ]
+        );
+    }
+
     #[test]
     fn selection_keeps_previous_turn_final_then_newest_interim() {
-        let items = [("A", false), ("A", true), ("B", false)];
+        let items = [(1, "A", false), (1, "A", true), (1, "B", false)];
 
         assert_eq!(select_indices_to_send(&items), vec![1, 2]);
     }
 
     #[test]
     fn selection_drops_superseded_requests_sharing_the_newest_text_id() {
-        let items = [("A", false), ("B", false), ("B", true)];
+        let items = [(1, "A", false), (1, "B", false), (1, "B", true)];
 
         assert_eq!(select_indices_to_send(&items), vec![2]);
     }
 
     #[test]
     fn selection_keeps_last_final_per_other_id_and_newest_last() {
-        let items = [("A", true), ("A", false), ("B", true), ("C", false)];
+        let items = [
+            (1, "A", true),
+            (1, "A", false),
+            (1, "B", true),
+            (1, "C", false),
+        ];
 
         assert_eq!(select_indices_to_send(&items), vec![0, 2, 3]);
     }
 
     #[test]
     fn selection_of_single_request_keeps_it() {
-        let items = [("A", false)];
+        let items = [(1, "A", false)];
 
         assert_eq!(select_indices_to_send(&items), vec![0]);
     }
 
     #[test]
     fn selection_of_empty_batch_is_empty() {
-        assert!(select_indices_to_send(&[]).is_empty());
+        assert!(select_indices_to_send::<u8>(&[]).is_empty());
+    }
+
+    #[test]
+    fn delayed_interim_cannot_replace_the_last_final_in_a_batch() {
+        let items = [
+            (1, "A", true),
+            (1, "A", true),
+            (2, "B", false),
+            (1, "A", false),
+        ];
+
+        assert_eq!(select_indices_to_send(&items), vec![1, 2]);
     }
 }

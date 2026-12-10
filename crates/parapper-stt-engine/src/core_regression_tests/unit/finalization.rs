@@ -504,12 +504,12 @@ fn timeout_during_nemotron_waits_for_parakeet_rerecognition_before_final() {
             .turn_detector(detector)
             .rerecognize_full_on_complete(true)
             .asr_model(AsrModel::NemoParakeetTdt0_6BV2Int8)
-            .interim_asr_model(AsrModel::NemotronSpeechStreamingEn0_6B320MsInt8)
+            .interim_asr_model(AsrModel::NemotronSpeechStreamingEn0_6BInt8)
             .turn_check_silence_ms(32);
         let asr_handle = builder.use_manual_asr();
         let outputs = builder.use_recording_phrase_sink();
         let (mut runtime, _config) = builder.build();
-        let route = RecognitionRoute::from_model(AsrModel::NemotronSpeechStreamingEn0_6B320MsInt8);
+        let route = RecognitionRoute::from_model(AsrModel::NemotronSpeechStreamingEn0_6BInt8);
         let mut request = interim_request_for_turn(1, 1);
         request.route = route;
         let mut turn = Turn::new("turn-1-1-0".to_string(), 0);
@@ -557,7 +557,7 @@ fn timeout_during_nemotron_waits_for_parakeet_rerecognition_before_final() {
         assert_eq!(
             requests
                 .iter()
-                .map(|request| (request.kind, request.route.model))
+                .map(|request| (request.kind, request.route.model()))
                 .collect::<Vec<_>>(),
             vec![(
                 AsrTaskKind::Rerecognition,
@@ -587,7 +587,7 @@ fn late_streaming_result_after_rerecognition_must_not_become_deferred_final() {
         .turn_detector(TurnDetector::Morph)
         .rerecognize_full_on_complete(true)
         .asr_model(AsrModel::NemoParakeetTdt0_6BV2Int8)
-        .interim_asr_model(AsrModel::NemotronSpeechStreamingEn0_6B320MsInt8)
+        .interim_asr_model(AsrModel::NemotronSpeechStreamingEn0_6BInt8)
         .interim_display(true);
     let asr = builder.use_manual_asr();
     let outputs = builder.use_recording_phrase_sink();
@@ -598,7 +598,7 @@ fn late_streaming_result_after_rerecognition_must_not_become_deferred_final() {
         None,
         &[1.0],
         &[vad(true)],
-        RecognitionRoute::from_model(AsrModel::NemotronSpeechStreamingEn0_6B320MsInt8),
+        RecognitionRoute::from_model(AsrModel::NemotronSpeechStreamingEn0_6BInt8),
         "Partial".into(),
         0,
     );
@@ -638,7 +638,7 @@ fn late_streaming_result_after_rerecognition_must_not_become_deferred_final() {
     assert_eq!(
         requests
             .iter()
-            .map(|request| (request.kind, request.route.model))
+            .map(|request| (request.kind, request.route.model()))
             .collect::<Vec<_>>(),
         vec![(
             AsrTaskKind::Rerecognition,
@@ -670,14 +670,14 @@ fn timeout_waits_for_queued_and_running_segments_correlated_to_an_allocated_turn
             .turn_detector(TurnDetector::Morph)
             .rerecognize_full_on_complete(true)
             .asr_model(AsrModel::NemoParakeetTdt0_6BV2Int8)
-            .interim_asr_model(AsrModel::NemotronSpeechStreamingEn0_6B320MsInt8)
+            .interim_asr_model(AsrModel::NemotronSpeechStreamingEn0_6BInt8)
             .interim_display(true);
         let asr = builder.use_manual_asr();
         let outputs = builder.use_recording_phrase_sink();
         let (mut runtime, _) = builder.build();
         let mut turn = recognized_turn_with_audio(1, "Streaming English", &[2.0; 2]);
         turn.draft_mut().route = Some(RecognitionRoute::from_model(
-            AsrModel::NemotronSpeechStreamingEn0_6B320MsInt8,
+            AsrModel::NemotronSpeechStreamingEn0_6BInt8,
         ));
         runtime_state(&mut runtime)
             .turn(1, turn)

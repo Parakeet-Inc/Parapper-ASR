@@ -1,6 +1,9 @@
 use std::borrow::Cow;
 
-use parapper_models::asr::{AsrModel, AsrTranscript, SAMPLE_RATE_HZ, StreamingSessionId};
+use parapper_models::asr::{
+    AsrModel, AsrModelConfig, AsrModelImplementation, AsrTranscript, SAMPLE_RATE_HZ,
+    StreamingSessionId,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{AsrModelRegistry, transcription::preprocess::prepare_asr_input_audio};
@@ -10,12 +13,12 @@ const STREAMING_FILE_CHUNK_SAMPLES: usize = SAMPLE_RATE_HZ as usize * 160 / 1_00
 
 /// Applies the model-specific boundary conditioning used by offline file jobs.
 ///
-/// `ReazonSpeech K2 V2` uses the same 320 ms edge-silence and 10 ms source-edge
+/// `ReazonSpeech` K2 v2 and Kanaria use the same 320 ms edge-silence and 10 ms source-edge
 /// fade as the live completion path. Other completion models receive the
 /// original samples unchanged.
 #[must_use]
 pub fn prepare_offline_model_input_audio(model: AsrModel, audio: &[f32]) -> Cow<'_, [f32]> {
-    if model == AsrModel::ReazonSpeechK2V2 {
+    if model.implementation() == AsrModelImplementation::ReazonSpeechK2 {
         prepare_asr_input_audio(audio, &[]).audio
     } else {
         Cow::Borrowed(audio)
@@ -163,7 +166,7 @@ impl OfflineTranscriptionService {
             let model_input =
                 prepare_offline_model_input_audio(request.model, request.samples.as_slice());
             self.models
-                .engine_mut(request.model)
+                .engine_mut(AsrModelConfig::with_default_params(request.model))
                 .map_err(|source| OfflineTranscriptionError::ModelUnavailable {
                     model: request.model,
                     source,
@@ -181,7 +184,7 @@ impl OfflineTranscriptionService {
     }
 }
 
-/// Replays complete files through the production 160 ms streaming lifecycle.
+/// Replays complete files through the production streaming lifecycle.
 ///
 /// This adapter exists for streaming-only Nemotron models. It deliberately
 /// does not route them through the live VAD runtime and does not zero-pad the
@@ -210,8 +213,23 @@ impl StreamingFileTranscriptionService {
         &mut self,
         request: OfflineTranscriptionRequest,
     ) -> Result<OfflineTranscriptionResult, OfflineTranscriptionError> {
+        let model_config = AsrModelConfig::with_default_params(request.model);
+        self.transcribe_with_model_config(request, model_config)
+    }
+
+    /// Transcribes one file using the selected Nemotron session.
+    ///
+    /// # Errors
+    ///
+    /// Returns a preflight error if the audio or model does not match, or an
+    /// inference error from streaming initialization, a push, or finalization.
+    pub fn transcribe_with_model_config(
+        &mut self,
+        request: OfflineTranscriptionRequest,
+        model_config: parapper_models::asr::AsrModelConfig,
+    ) -> Result<OfflineTranscriptionResult, OfflineTranscriptionError> {
         validate_audio_request(&request)?;
-        if !request.model.is_nemotron() {
+        if model_config.model != request.model || !model_config.model.is_nemotron() {
             return Err(OfflineTranscriptionError::UnsupportedStreamingModel {
                 model: request.model,
             });
@@ -219,8 +237,7 @@ impl StreamingFileTranscriptionService {
 
         let session = StreamingSessionId::new(self.next_session_id, None);
         self.next_session_id = self.next_session_id.wrapping_add(1);
-        let model = request.model;
-        self.engine_mut(model)?
+        self.engine_mut(model_config)?
             .start_stream(
                 session,
                 parapper_models::asr::AsrStreamConfig {
@@ -233,15 +250,15 @@ impl StreamingFileTranscriptionService {
             )
             .map_err(|source| OfflineTranscriptionError::Inference { source })?;
         for chunk in request.samples.chunks(STREAMING_FILE_CHUNK_SAMPLES) {
-            if let Err(source) = self.engine_mut(model)?.push_stream(session, chunk) {
-                self.cancel(model, session);
+            if let Err(source) = self.engine_mut(model_config)?.push_stream(session, chunk) {
+                self.cancel(model_config, session);
                 return Err(OfflineTranscriptionError::Inference { source });
             }
         }
-        let transcript = match self.engine_mut(model)?.finish_stream(session) {
+        let transcript = match self.engine_mut(model_config)?.finish_stream(session) {
             Ok(transcript) => transcript,
             Err(source) => {
-                self.cancel(model, session);
+                self.cancel(model_config, session);
                 return Err(OfflineTranscriptionError::Inference { source });
             }
         };
@@ -249,22 +266,29 @@ impl StreamingFileTranscriptionService {
             job_id: request.job_id,
             source_duration_samples: request.samples.len() as u64,
             source_sample_rate_hz: request.sample_rate_hz,
-            model,
+            model: request.model,
             transcript,
         })
     }
 
     fn engine_mut(
         &mut self,
-        model: AsrModel,
+        model_config: parapper_models::asr::AsrModelConfig,
     ) -> Result<&mut dyn parapper_models::asr::AsrEngine, OfflineTranscriptionError> {
-        self.models
-            .engine_mut(model)
-            .map_err(|source| OfflineTranscriptionError::ModelUnavailable { model, source })
+        self.models.engine_mut(model_config).map_err(|source| {
+            OfflineTranscriptionError::ModelUnavailable {
+                model: model_config.model,
+                source,
+            }
+        })
     }
 
-    fn cancel(&mut self, model: AsrModel, session: StreamingSessionId) {
-        if let Ok(engine) = self.models.engine_mut(model) {
+    fn cancel(
+        &mut self,
+        model_config: parapper_models::asr::AsrModelConfig,
+        session: StreamingSessionId,
+    ) {
+        if let Ok(engine) = self.models.engine_mut(model_config) {
             engine.cancel_stream(session);
         }
     }
@@ -318,7 +342,9 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use anyhow::Result;
-    use parapper_models::asr::{AsrEngine, AsrModel, AsrTranscript, SAMPLE_RATE_HZ};
+    use parapper_models::asr::{
+        AsrEngine, AsrModel, AsrModelConfig, AsrTranscript, SAMPLE_RATE_HZ,
+    };
 
     use crate::{
         AsrModelRegistry, OfflineTranscriptionError, OfflineTranscriptionRequest,
@@ -337,12 +363,12 @@ mod tests {
         }
     }
 
-    fn service() -> (OfflineTranscriptionService, Arc<Mutex<Vec<Vec<f32>>>>) {
+    fn service(model: AsrModel) -> (OfflineTranscriptionService, Arc<Mutex<Vec<Vec<f32>>>>) {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let mut models = AsrModelRegistry::default();
         models
             .insert(
-                AsrModel::ReazonSpeechK2V2,
+                AsrModelConfig::with_default_params(model),
                 Box::new(RecordingEngine {
                     calls: Arc::clone(&calls),
                 }),
@@ -361,52 +387,59 @@ mod tests {
     }
 
     #[test]
-    fn thirty_second_reazon_job_adds_production_edge_silence_and_preserves_source_duration() {
-        let (mut service, calls) = service();
-        let sample_count = SAMPLE_RATE_HZ as usize * 30;
-        let edge_samples = SAMPLE_RATE_HZ as usize * 320 / 1_000;
+    fn thirty_second_k2_compatible_job_adds_production_edge_silence_and_preserves_source_duration()
+    {
+        for model in [AsrModel::ReazonSpeechK2V2, AsrModel::KanariaJaLocal] {
+            let (mut service, calls) = service(model);
+            let sample_count = SAMPLE_RATE_HZ as usize * 30;
+            let edge_samples = SAMPLE_RATE_HZ as usize * 320 / 1_000;
 
-        let result = service
-            .transcribe(request("sample-30s", sample_count))
-            .unwrap();
+            let result = service
+                .transcribe(OfflineTranscriptionRequest {
+                    model,
+                    ..request("sample-30s", sample_count)
+                })
+                .unwrap();
 
-        assert_eq!(
-            result,
-            crate::OfflineTranscriptionResult {
-                job_id: "sample-30s".to_owned(),
-                source_duration_samples: sample_count as u64,
-                source_sample_rate_hz: SAMPLE_RATE_HZ,
-                model: AsrModel::ReazonSpeechK2V2,
-                transcript: AsrTranscript::from_text("認識結果"),
-            }
-        );
-        let calls = calls.lock().unwrap();
-        assert_eq!(calls.len(), 1);
-        let model_input = &calls[0];
-        assert_eq!(model_input.len(), sample_count + edge_samples * 2);
-        assert!(
-            model_input[..edge_samples]
-                .iter()
-                .all(|&sample| sample == 0.0)
-        );
-        assert!(
-            model_input[edge_samples + sample_count..]
-                .iter()
-                .all(|&sample| sample == 0.0)
-        );
-        assert!(
-            model_input[edge_samples].abs() < f32::EPSILON,
-            "the source edge is faded in"
-        );
-        assert!(
-            (model_input[edge_samples + SAMPLE_RATE_HZ as usize / 100] - 0.25).abs() < f32::EPSILON,
-            "the signal reaches full amplitude after the 10 ms fade"
-        );
+            assert_eq!(
+                result,
+                crate::OfflineTranscriptionResult {
+                    job_id: "sample-30s".to_owned(),
+                    source_duration_samples: sample_count as u64,
+                    source_sample_rate_hz: SAMPLE_RATE_HZ,
+                    model,
+                    transcript: AsrTranscript::from_text("認識結果"),
+                }
+            );
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            let model_input = &calls[0];
+            assert_eq!(model_input.len(), sample_count + edge_samples * 2);
+            assert!(
+                model_input[..edge_samples]
+                    .iter()
+                    .all(|&sample| sample == 0.0)
+            );
+            assert!(
+                model_input[edge_samples + sample_count..]
+                    .iter()
+                    .all(|&sample| sample == 0.0)
+            );
+            assert!(
+                model_input[edge_samples].abs() < f32::EPSILON,
+                "the source edge is faded in"
+            );
+            assert!(
+                (model_input[edge_samples + SAMPLE_RATE_HZ as usize / 100] - 0.25).abs()
+                    < f32::EPSILON,
+                "the signal reaches full amplitude after the 10 ms fade"
+            );
+        }
     }
 
     #[test]
     fn consecutive_jobs_reuse_one_engine_and_preserve_job_identity() {
-        let (mut service, calls) = service();
+        let (mut service, calls) = service(AsrModel::ReazonSpeechK2V2);
 
         let first = service.transcribe(request("first", 16_000)).unwrap();
         let second = service.transcribe(request("second", 8_000)).unwrap();
@@ -425,7 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn offline_edge_silence_is_reazonspeech_specific() {
+    fn offline_edge_silence_is_specific_to_k2_transducers() {
         let audio = [0.25, -0.5];
 
         let parakeet =
@@ -437,7 +470,7 @@ mod tests {
 
     #[test]
     fn empty_over_limit_wrong_rate_and_streaming_only_jobs_fail_before_inference() {
-        let (mut service, calls) = service();
+        let (mut service, calls) = service(AsrModel::ReazonSpeechK2V2);
         assert!(matches!(
             service.transcribe(OfflineTranscriptionRequest {
                 job_id: " ".to_owned(),
@@ -462,11 +495,11 @@ mod tests {
         ));
         assert!(matches!(
             service.transcribe(OfflineTranscriptionRequest {
-                model: AsrModel::Nemotron3_5AsrStreaming0_6B160MsInt8,
+                model: AsrModel::Nemotron3_5AsrStreaming0_6BInt8,
                 ..request("streaming-only", 16_000)
             }),
             Err(OfflineTranscriptionError::UnsupportedModel {
-                model: AsrModel::Nemotron3_5AsrStreaming0_6B160MsInt8
+                model: AsrModel::Nemotron3_5AsrStreaming0_6BInt8
             })
         ));
         assert!(matches!(
@@ -533,11 +566,11 @@ mod tests {
     #[test]
     fn streaming_file_job_uses_160ms_chunks_and_finalizes_unpadded_tail() {
         let events = Arc::new(Mutex::new(Vec::new()));
-        let model = AsrModel::Nemotron3_5AsrStreaming0_6B160MsInt8;
+        let model = AsrModel::Nemotron3_5AsrStreaming0_6BInt8;
         let mut models = AsrModelRegistry::default();
         models
             .insert(
-                model,
+                AsrModelConfig::with_default_params(model),
                 Box::new(RecordingStreamingEngine {
                     events: Arc::clone(&events),
                 }),

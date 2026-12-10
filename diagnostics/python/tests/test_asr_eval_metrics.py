@@ -7,7 +7,7 @@ from pathlib import Path
 MODULE_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(MODULE_DIR))
 
-from asr_eval_metrics import (  # noqa: E402
+from parapper_diagnostics.asr_eval_metrics import (  # noqa: E402
     align_characters,
     diagnostic_normalize,
     semantic_normalize,

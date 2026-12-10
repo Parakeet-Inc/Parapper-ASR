@@ -477,7 +477,7 @@ impl RuntimeStateBuilder<'_> {
 
     fn pending_turn_check(self, previous_segment_id: u64) -> Self {
         self.runtime.pending.turn_check = Some(PendingTurnCheck {
-            queued_at: std::time::Instant::now(),
+            queued_at: web_time::Instant::now(),
             previous_segment_id,
             activity_epoch: self.runtime.activity.segment_activity_epoch,
         });
@@ -561,7 +561,7 @@ impl RecognitionSessionTestBuilder {
     }
 
     fn interim_asr_model(mut self, model: AsrModel) -> Self {
-        self.config.asr.interim_model = Some(model);
+        self.config.asr.interim_model = Some(parapper_models::asr::AsrModelConfig::with_default_params(model));
         self
     }
 
@@ -785,7 +785,7 @@ fn pending_segment(
         vad_results,
         reason,
         range: AudioRange::new(GlobalSampleIndex(range.start), GlobalSampleIndex(range.end)),
-        queued_at: std::time::Instant::now(),
+        queued_at: web_time::Instant::now(),
         created_at_frame: VadFrameIndex(segment_id),
     }
 }
@@ -870,7 +870,7 @@ fn interim_request_for_turn(request_id: u64, turn_id: u64) -> AsrRequest {
         source_audio: vec![1.0],
         source_vad_results: vec![vad(true)],
         close_reason: Some(SegmentCloseReason::InterimResultSilenceReached),
-        queued_at: std::time::Instant::now(),
+        queued_at: web_time::Instant::now(),
         created_at_frame: VadFrameIndex(1),
     }
 }

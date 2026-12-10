@@ -21,6 +21,7 @@ Parapper の開発環境、実装構成、外部連携仕様への入口です�
 
 ## モデルと外部サービスを保守する
 
+- [Kanaria RNN-Tのローカル導入](./kanaria-artifacts.md) — モデルフォルダの構成、認識モード、実モデルテスト
 - [CAT-Translate 0.8B ONNX export・公開手順](./cat-translate-onnx-release.md) — 固定した source から配布物を再現・検証する手順
 - [ゆかコネNEOローカル翻訳サーバー確認ページ](./ync-neo-local-translation-server-check.html) — ブラウザから localhost の翻訳 API を確認する補助ページ
 

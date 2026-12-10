@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use parapper_models::asr::{AsrLanguage, AsrModel};
+use parapper_models::asr::{AsrLanguage, AsrModel, AsrModelConfig};
 use serde::{Deserialize, Serialize};
 
 use crate::{SourceIdentitySnapshot, SourceSessionKey, transcription::route::RecognitionRoute};
@@ -52,6 +52,7 @@ pub struct RecognizedTurn {
     pub phrase: Arc<[f32]>,
     pub text: String,
     pub source_asr_model: AsrModel,
+    pub source_asr_latency_ms: Option<u32>,
     pub source_language: AsrLanguage,
     pub detected_language: Option<String>,
     pub meta: RecognizedTextMeta,
@@ -65,7 +66,7 @@ impl RecognizedTurn {
     pub fn new(
         phrase: Vec<f32>,
         text: String,
-        source_asr_model: AsrModel,
+        model_config: AsrModelConfig,
         source_language: AsrLanguage,
         detected_language: Option<String>,
         meta: RecognizedTextMeta,
@@ -74,12 +75,19 @@ impl RecognizedTurn {
         Self {
             phrase: phrase.into(),
             text,
-            source_asr_model,
+            source_asr_model: model_config.model,
+            source_asr_latency_ms: model_config.latency_ms(),
             source_language,
             detected_language,
             meta,
             elapsed_millis,
         }
+    }
+
+    #[must_use]
+    pub fn legacy_nemotron_id(&self) -> Option<String> {
+        AsrModelConfig::nemotron(self.source_asr_model, self.source_asr_latency_ms?)?
+            .legacy_nemotron_id()
     }
 
     #[must_use]
@@ -94,7 +102,7 @@ impl RecognizedTurn {
         Self::new(
             phrase,
             text,
-            route.model,
+            route.model_config(),
             route.language,
             detected_language,
             meta,

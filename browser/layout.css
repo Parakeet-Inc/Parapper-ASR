@@ -1,0 +1,4 @@
+#root > [data-parapper-app="mobile"] {
+  max-width: 720px;
+  margin-inline: auto;
+}

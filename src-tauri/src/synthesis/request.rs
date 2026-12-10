@@ -1,14 +1,13 @@
+use parapper_stt_engine::trim_continuation_marker;
+
 use crate::{
     config::{
-        AsrModel, DeliveryRouteSnapshot, LocalTtsVoice, ParapperConfig, SpeechBackend,
-        SpeechSourceKind,
+        DeliveryRouteSnapshot, LocalTtsVoice, ParapperConfig, SpeechBackend, SpeechSourceKind,
+        TranslationLanguage, translation_language_from_asr_language,
     },
     delivery::{
         RecognitionSourceMeta, RecognizedTextOutput,
-        common::{
-            SpeechTextSource, speech_mapping_matches, speech_timing_allows,
-            text_format::trim_continuation_marker,
-        },
+        common::{SpeechTextSource, speech_mapping_matches, speech_timing_allows},
     },
 };
 
@@ -39,27 +38,6 @@ pub(crate) fn build_speech_requests_with_source_meta(
     source_event_id: &str,
     source_meta: &RecognitionSourceMeta,
     source: SpeechTextSource<'_>,
-    source_asr_model: AsrModel,
-    is_final: bool,
-    text: &str,
-) -> Vec<QueuedSpeechRequest> {
-    build_speech_requests_inner(
-        config,
-        source_event_id,
-        source_meta,
-        source,
-        source_asr_model,
-        is_final,
-        text,
-    )
-}
-
-fn build_speech_requests_inner(
-    config: &ParapperConfig,
-    source_event_id: &str,
-    source_meta: &RecognitionSourceMeta,
-    source: SpeechTextSource<'_>,
-    source_asr_model: AsrModel,
     is_final: bool,
     text: &str,
 ) -> Vec<QueuedSpeechRequest> {
@@ -70,11 +48,13 @@ fn build_speech_requests_inner(
     if text.is_empty() {
         return Vec::new();
     }
+    let source_id = config.mapping_source_id(source_meta.identity.source_id.as_str());
     config
         .speech
         .mappings
         .iter()
-        .filter(|mapping| speech_mapping_matches(mapping, source, source_asr_model))
+        .find(|mapping| speech_mapping_matches(mapping, source, source_id))
+        .into_iter()
         .map(|mapping| QueuedSpeechRequest {
             port: config.translation.ync_plugin_port,
             id: format!("speech-{source_event_id}-{}", mapping.id),
@@ -100,17 +80,15 @@ pub(crate) fn build_speech_requests(
     config: &ParapperConfig,
     source_event_id: &str,
     source: SpeechTextSource<'_>,
-    source_asr_model: AsrModel,
     is_final: bool,
     text: &str,
 ) -> Vec<QueuedSpeechRequest> {
     let source_meta = test_source_meta(source_event_id, 1);
-    build_speech_requests_inner(
+    build_speech_requests_with_source_meta(
         config,
         source_event_id,
         &source_meta,
         source,
-        source_asr_model,
         is_final,
         text,
     )
@@ -156,8 +134,12 @@ pub(crate) fn speech_requests_for_recognized_text(
         &scoped_config,
         recognized_text_id,
         output.meta.source(),
-        SpeechTextSource::Recognition,
-        output.source_asr_model,
+        SpeechTextSource::Recognition {
+            language: output.detected_language.as_deref().or_else(|| {
+                translation_language_from_asr_language(output.source_language)
+                    .map(TranslationLanguage::as_code)
+            }),
+        },
         output.meta.is_final,
         &text,
     )
@@ -174,14 +156,14 @@ fn speech_volume_db_to_gain(volume_db: f32) -> f32 {
 
 fn speech_source_kind(source: SpeechTextSource<'_>) -> SpeechSourceKind {
     match source {
-        SpeechTextSource::Recognition => SpeechSourceKind::Recognition,
+        SpeechTextSource::Recognition { .. } => SpeechSourceKind::Recognition,
         SpeechTextSource::Translation { .. } => SpeechSourceKind::Translation,
     }
 }
 
 fn speech_source_target_lang(source: SpeechTextSource<'_>) -> Option<String> {
     match source {
-        SpeechTextSource::Recognition => None,
+        SpeechTextSource::Recognition { .. } => None,
         SpeechTextSource::Translation { target_lang } => Some(target_lang.to_string()),
     }
 }

@@ -21,7 +21,7 @@ pub enum ConfirmationReason {
 pub struct PendingFinalization {
     turn_id: u64,
     pub reason: ConfirmationReason,
-    pub queued_at: std::time::Instant,
+    pub queued_at: web_time::Instant,
     pub needs_asr: bool,
 }
 
@@ -31,7 +31,7 @@ impl PendingFinalization {
         Self {
             turn_id,
             reason: ConfirmationReason::Detector,
-            queued_at: std::time::Instant::now(),
+            queued_at: web_time::Instant::now(),
             needs_asr: false,
         }
     }
@@ -44,7 +44,7 @@ impl PendingFinalization {
 
 #[derive(Clone, Copy)]
 pub struct PendingTurnCheck {
-    pub queued_at: std::time::Instant,
+    pub queued_at: web_time::Instant,
     pub previous_segment_id: u64,
     pub activity_epoch: u64,
 }
@@ -212,7 +212,7 @@ impl InterimAsrState {
                     active.range_start,
                     GlobalSampleIndex(active.range_start.0 + end as u64),
                 ),
-                queued_at: std::time::Instant::now(),
+                queued_at: web_time::Instant::now(),
                 created_at_frame: active.created_at_frame,
             });
         }

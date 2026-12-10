@@ -139,10 +139,7 @@ impl TextEventV1 {
                 output_sequence: source.output_sequence,
                 segment_id: source.segment_id,
                 previous_segment_id: source.previous_segment_id,
-                source_asr_model: serde_json::to_value(event.source_asr_model)
-                    .ok()
-                    .and_then(|value| value.as_str().map(str::to_owned))
-                    .unwrap_or_else(|| format!("{:?}", event.source_asr_model)),
+                source_asr_model: event.source_asr_model_id.clone(),
                 source_language: serde_json::to_value(event.source_language)
                     .ok()
                     .and_then(|value| value.as_str().map(str::to_owned))
@@ -159,7 +156,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        config::{AsrLanguage, AsrModel, DeliveryRouteSnapshot, HttpPayloadFormat, NeoSendTiming},
+        config::{AsrLanguage, DeliveryRouteSnapshot, HttpPayloadFormat, NeoSendTiming},
         recognition::events::{RecognitionSourceMeta, TranslationTextStatus},
     };
 
@@ -180,7 +177,7 @@ mod tests {
                 segment_id: 11,
                 previous_segment_id: Some(7),
             },
-            source_asr_model: AsrModel::ReazonSpeechK2V2,
+            source_asr_model_id: "reazonspeech_k2_v2".to_owned(),
             source_language: AsrLanguage::Japanese,
             route: DeliveryRouteSnapshot {
                 profile_id: "source-profile".to_owned(),

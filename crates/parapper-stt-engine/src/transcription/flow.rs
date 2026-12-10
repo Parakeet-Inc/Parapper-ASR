@@ -57,7 +57,7 @@ impl RecognitionSession {
             source_vad_results,
             reason,
             range: AudioRange::new(start_sample, end_sample),
-            queued_at: std::time::Instant::now(),
+            queued_at: web_time::Instant::now(),
             created_at_frame: VadFrameIndex(self.counters.next_vad_frame_index),
         };
         if reason == SegmentCloseReason::InterimResultSilenceReached {
@@ -144,7 +144,7 @@ impl RecognitionSession {
                 .config
                 .asr
                 .interim_model
-                .unwrap_or(self.config.asr.model)
+                .map_or(self.config.asr.model, |model_config| model_config.model)
                 .is_nemotron()
     }
 
@@ -521,7 +521,7 @@ impl RecognitionSession {
                 .and_then(|id| self.turn_store.turns.get(&id))
                 .and_then(|turn| turn.draft().route)
                 .filter(|route| {
-                    request.kind == AsrTaskKind::InterimDisplay || !route.model.is_interim_only()
+                    request.kind == AsrTaskKind::InterimDisplay || !route.model().is_interim_only()
                 }),
             last_recognition_route: self.turn_store.last_recognition_route,
             default_route: RecognitionRoute::from_model(self.config.asr.model),
@@ -913,7 +913,7 @@ mod tests {
             vad_results,
             reason,
             range: AudioRange::new(GlobalSampleIndex(range.start), GlobalSampleIndex(range.end)),
-            queued_at: std::time::Instant::now(),
+            queued_at: web_time::Instant::now(),
             created_at_frame: VadFrameIndex(segment_id),
         }
     }
@@ -941,7 +941,7 @@ mod tests {
             source_audio: vec![1.0; usize::try_from(range.end - range.start).unwrap()],
             source_vad_results: vec![vad(true)],
             close_reason: Some(SegmentCloseReason::EndSilenceReached),
-            queued_at: std::time::Instant::now(),
+            queued_at: web_time::Instant::now(),
             created_at_frame: VadFrameIndex(1),
         }
     }

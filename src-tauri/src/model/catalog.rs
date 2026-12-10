@@ -1,10 +1,13 @@
 use crate::config::{AsrModel, LocalTranslationModel, LocalTtsVoice, NoiseCancellationModel};
+use parapper_models::{nc_contract::UL_UNAS, tts::supertonic_required_files};
 pub use parapper_stt_engine::NamoTurnDetectorModel;
 
 pub(crate) const VAD_MODEL_URL: &str =
     "https://github.com/snakers4/silero-vad/raw/refs/tags/v6.0/src/silero_vad/data/silero_vad.onnx";
 const ASR_MODEL_BASE_URL: &str = "https://huggingface.co/reazon-research/reazonspeech-k2-v2/resolve/291488c8151be24d7da4bf7af26e533fad96e407";
 const ASR_MODEL_DIR_NAME_JA: &str = "sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01";
+const KANARIA_V1_0_BASE_URL: &str = "https://huggingface.co/Parakeet-Inc/kanaria/resolve/ead5e7489283b69b7d3ee5657c41695cadeacaa4/onnx/v1_0";
+const NEMOTRON_JA_V0_1_BASE_URL: &str = "https://huggingface.co/Parakeet-Inc/nemotron-3.5-asr-streaming-japanese/resolve/dffdb11fba3b2c2431e67a2e9fcbf743861d841b/onnx/v0_1";
 const REAZON_STATIC_EMBEDDING_BASE_URL: &str = "https://huggingface.co/hotchpotch/static-embedding-japanese/resolve/95b3d9c80a7ccf604e2b5daee7b1b3eed6b1a9d3";
 const ASR_MODEL_BASE_URL_NEMO_PARAKEET_TDT_CTC_0_6B_JA_35000_INT8: &str = "https://huggingface.co/nadare/parakeet-tdt_ctc-0.6b-ja-onnx-dynamic-int8/resolve/ab9073e4b457a4eb3df4e362946404be8adc0b1e";
 const ASR_MODEL_DIR_NAME_NEMO_PARAKEET_TDT_CTC_0_6B_JA_35000_INT8: &str =
@@ -105,42 +108,7 @@ const LOCAL_TRANSLATION_MODEL_FILES_CAT_TRANSLATE_0_8B_Q4_K_QUANT: &[&str] = &[
     "distribution-manifest.json",
     "SHA256SUMS",
 ];
-const SUPERTONIC_ONNX_TTS_REQUIRED_FILES: &[&str] = &[
-    "LICENSE",
-    "onnx/duration_predictor.onnx",
-    "onnx/text_encoder.onnx",
-    "onnx/vector_estimator.onnx",
-    "onnx/vocoder.onnx",
-    "onnx/tts.json",
-    "onnx/unicode_indexer.json",
-    "voice_styles/F1.json",
-    "voice_styles/F2.json",
-    "voice_styles/F3.json",
-    "voice_styles/F4.json",
-    "voice_styles/F5.json",
-    "voice_styles/M1.json",
-    "voice_styles/M2.json",
-    "voice_styles/M3.json",
-    "voice_styles/M4.json",
-    "voice_styles/M5.json",
-];
-const SUPERTONIC3_QUANTIZED_ONNX_TTS_REQUIRED_FILES: &[&str] = &[
-    "onnx/duration_predictor.onnx",
-    "onnx/text_encoder.onnx",
-    "onnx/vector_estimator.onnx",
-    "onnx/vocoder.onnx",
-    "onnx/tts.json",
-    "onnx/unicode_indexer.json",
-    "voice_styles/F1.json",
-    "voice_styles/F2.json",
-    "voice_styles/F3.json",
-    "voice_styles/F4.json",
-    "voice_styles/F5.json",
-    "voice_styles/M1.json",
-    "voice_styles/M2.json",
-    "voice_styles/M3.json",
-    "voice_styles/M4.json",
-    "voice_styles/M5.json",
+const SUPERTONIC3_QUANTIZED_DISTRIBUTION_FILES: &[&str] = &[
     "LICENSE",
     "MODEL_CARD.md",
     "THIRD_PARTY_NOTICES.md",
@@ -152,23 +120,17 @@ const SUPERTONIC3_QUANTIZED_ONNX_TTS_REQUIRED_FILES: &[&str] = &[
 ];
 const NOISE_CANCELLATION_MODEL_BASE_URL_UL_UNAS: &str = "https://raw.githubusercontent.com/Xiaobin-Rong/ul-unas/refs/heads/main/ulunas_onnx/onnx_models";
 const NOISE_CANCELLATION_MODEL_DIR_NAME_UL_UNAS: &str = "ul-unas";
-const NOISE_CANCELLATION_MODEL_FILES_UL_UNAS: &[&str] = &["ulunas_stream_simple.onnx"];
+const NOISE_CANCELLATION_MODEL_FILES_UL_UNAS: &[&str] = &[UL_UNAS.filename];
 
 pub(crate) const ALL_ASR_MODELS: &[AsrModel] = &[
     AsrModel::ReazonSpeechK2V2,
+    AsrModel::KanariaJaLocal,
     AsrModel::NemoParakeetTdtCtc0_6BJa35000Int8,
     AsrModel::NemoParakeetTdt0_6BV2Int8,
     AsrModel::NemoParakeetTdt0_6BV3Int8,
-    AsrModel::NemotronSpeechStreamingEn0_6B80MsInt8,
-    AsrModel::NemotronSpeechStreamingEn0_6B160MsInt8,
-    AsrModel::NemotronSpeechStreamingEn0_6B320MsInt8,
-    AsrModel::NemotronSpeechStreamingEn0_6B560MsInt8,
-    AsrModel::NemotronSpeechStreamingEn0_6B1120MsInt8,
-    AsrModel::Nemotron3_5AsrStreaming0_6B80MsInt8,
-    AsrModel::Nemotron3_5AsrStreaming0_6B160MsInt8,
-    AsrModel::Nemotron3_5AsrStreaming0_6B320MsInt8,
-    AsrModel::Nemotron3_5AsrStreaming0_6B560MsInt8,
-    AsrModel::Nemotron3_5AsrStreaming0_6B1120MsInt8,
+    AsrModel::NemotronSpeechStreamingEn0_6BInt8,
+    AsrModel::Nemotron3_5AsrStreaming0_6BInt8,
+    AsrModel::NemotronJaLocal,
 ];
 
 pub(crate) const ALL_NAMO_TURN_DETECTOR_MODELS: &[NamoTurnDetectorModel] = &[
@@ -190,77 +152,69 @@ pub(crate) struct FileIntegrity {
     pub sha256: &'static str,
 }
 
-pub(crate) fn asr_model_base_url(model: AsrModel) -> &'static str {
+fn asr_model_base_url(model: AsrModel) -> &'static str {
     match model {
+        AsrModel::KanariaJaLocal => KANARIA_V1_0_BASE_URL,
+        AsrModel::NemotronJaLocal => NEMOTRON_JA_V0_1_BASE_URL,
         AsrModel::ReazonSpeechK2V2 => ASR_MODEL_BASE_URL,
         AsrModel::NemoParakeetTdtCtc0_6BJa35000Int8 => {
             ASR_MODEL_BASE_URL_NEMO_PARAKEET_TDT_CTC_0_6B_JA_35000_INT8
         }
         AsrModel::NemoParakeetTdt0_6BV2Int8 => ASR_MODEL_BASE_URL_NEMO_PARAKEET_TDT_0_6B_V2_INT8,
         AsrModel::NemoParakeetTdt0_6BV3Int8 => ASR_MODEL_BASE_URL_NEMO_PARAKEET_TDT_0_6B_V3_INT8,
-        AsrModel::NemotronSpeechStreamingEn0_6B80MsInt8
-        | AsrModel::NemotronSpeechStreamingEn0_6B160MsInt8
-        | AsrModel::NemotronSpeechStreamingEn0_6B320MsInt8
-        | AsrModel::NemotronSpeechStreamingEn0_6B560MsInt8
-        | AsrModel::NemotronSpeechStreamingEn0_6B1120MsInt8
-        | AsrModel::Nemotron3_5AsrStreaming0_6B80MsInt8
-        | AsrModel::Nemotron3_5AsrStreaming0_6B160MsInt8
-        | AsrModel::Nemotron3_5AsrStreaming0_6B320MsInt8
-        | AsrModel::Nemotron3_5AsrStreaming0_6B560MsInt8
-        | AsrModel::Nemotron3_5AsrStreaming0_6B1120MsInt8 => {
+        AsrModel::NemotronSpeechStreamingEn0_6BInt8 | AsrModel::Nemotron3_5AsrStreaming0_6BInt8 => {
             ASR_MODEL_BASE_URL_SHERPA_ONNX_RELEASES
         }
     }
 }
 
+pub(crate) fn asr_model_file_url(model: AsrModel, local_name: &str) -> String {
+    let remote_name = match (model, local_name) {
+        (AsrModel::KanariaJaLocal, name) => name.strip_prefix("onnx/").unwrap_or(name),
+        (AsrModel::NemotronJaLocal, "encoder.int8.onnx") => "encoder.q8.onnx",
+        (_, name) => name,
+    };
+    format!("{}/{remote_name}?download=true", asr_model_base_url(model))
+}
+
 pub(crate) fn asr_model_dir_name(model: AsrModel) -> &'static str {
     match model {
         AsrModel::ReazonSpeechK2V2 => ASR_MODEL_DIR_NAME_JA,
+        AsrModel::KanariaJaLocal => "kanaria-v1.0",
+        AsrModel::NemotronJaLocal => "nemotron-ja-v0.1",
         AsrModel::NemoParakeetTdtCtc0_6BJa35000Int8 => {
             ASR_MODEL_DIR_NAME_NEMO_PARAKEET_TDT_CTC_0_6B_JA_35000_INT8
         }
         AsrModel::NemoParakeetTdt0_6BV2Int8 => ASR_MODEL_DIR_NAME_NEMO_PARAKEET_TDT_0_6B_V2_INT8,
         AsrModel::NemoParakeetTdt0_6BV3Int8 => ASR_MODEL_DIR_NAME_NEMO_PARAKEET_TDT_0_6B_V3_INT8,
-        AsrModel::NemotronSpeechStreamingEn0_6B80MsInt8
-        | AsrModel::NemotronSpeechStreamingEn0_6B160MsInt8
-        | AsrModel::NemotronSpeechStreamingEn0_6B320MsInt8
-        | AsrModel::NemotronSpeechStreamingEn0_6B560MsInt8
-        | AsrModel::NemotronSpeechStreamingEn0_6B1120MsInt8 => {
+        AsrModel::NemotronSpeechStreamingEn0_6BInt8 => {
             ASR_MODEL_DIR_NAME_NEMOTRON_SPEECH_STREAMING_EN_0_6B_560MS_INT8
         }
-        AsrModel::Nemotron3_5AsrStreaming0_6B80MsInt8
-        | AsrModel::Nemotron3_5AsrStreaming0_6B160MsInt8
-        | AsrModel::Nemotron3_5AsrStreaming0_6B320MsInt8
-        | AsrModel::Nemotron3_5AsrStreaming0_6B560MsInt8
-        | AsrModel::Nemotron3_5AsrStreaming0_6B1120MsInt8 => {
+        AsrModel::Nemotron3_5AsrStreaming0_6BInt8 => {
             ASR_MODEL_DIR_NAME_NEMOTRON_3_5_ASR_STREAMING_0_6B_560MS_INT8
         }
     }
 }
 
 pub(crate) fn asr_model_archive_name(model: AsrModel) -> Option<String> {
-    model
-        .is_nemotron()
-        .then(|| format!("{}.tar.bz2", asr_model_dir_name(model)))
+    asr_model_archive_integrity(model).map(|_| format!("{}.tar.bz2", asr_model_dir_name(model)))
+}
+
+pub(crate) fn asr_model_archive_url(model: AsrModel, archive_name: &str) -> String {
+    format!("{}/{archive_name}", asr_model_base_url(model))
 }
 
 pub(crate) fn asr_model_archive_integrity(model: AsrModel) -> Option<FileIntegrity> {
     match model {
-        AsrModel::NemotronSpeechStreamingEn0_6B80MsInt8
-        | AsrModel::NemotronSpeechStreamingEn0_6B160MsInt8
-        | AsrModel::NemotronSpeechStreamingEn0_6B320MsInt8
-        | AsrModel::NemotronSpeechStreamingEn0_6B560MsInt8
-        | AsrModel::NemotronSpeechStreamingEn0_6B1120MsInt8 => {
+        AsrModel::NemotronSpeechStreamingEn0_6BInt8 => {
             Some(ASR_MODEL_ARCHIVE_INTEGRITY_NEMOTRON_SPEECH_STREAMING_EN_0_6B_560MS_INT8)
         }
-        AsrModel::Nemotron3_5AsrStreaming0_6B80MsInt8
-        | AsrModel::Nemotron3_5AsrStreaming0_6B160MsInt8
-        | AsrModel::Nemotron3_5AsrStreaming0_6B320MsInt8
-        | AsrModel::Nemotron3_5AsrStreaming0_6B560MsInt8
-        | AsrModel::Nemotron3_5AsrStreaming0_6B1120MsInt8 => {
+        AsrModel::Nemotron3_5AsrStreaming0_6BInt8 => {
             Some(ASR_MODEL_ARCHIVE_INTEGRITY_NEMOTRON_3_5_ASR_STREAMING_0_6B_560MS_INT8)
         }
         AsrModel::ReazonSpeechK2V2
+        | AsrModel::KanariaJaLocal
+        | AsrModel::NemotronJaLocal
         | AsrModel::NemoParakeetTdtCtc0_6BJa35000Int8
         | AsrModel::NemoParakeetTdt0_6BV2Int8
         | AsrModel::NemoParakeetTdt0_6BV3Int8 => None,
@@ -275,6 +229,50 @@ pub(crate) fn asr_model_required_file_names(
 }
 
 pub(crate) fn asr_model_file_integrity(model: AsrModel, file_name: &str) -> Option<FileIntegrity> {
+    if model == AsrModel::KanariaJaLocal {
+        let integrity = match file_name {
+            "onnx/encoder.q8.onnx" => FileIntegrity {
+                size: 264_416_316,
+                sha256: "462b7554baad4a64ec9272cfe5126904c296c5be7e6ca6ada9aa4709d33af115",
+            },
+            "onnx/decoder.onnx" => FileIntegrity {
+                size: 11_796_276,
+                sha256: "c707b1ec5a984187731492ffe7fdcf71d07c3100d00994df95407dd0814b456b",
+            },
+            "onnx/joiner.onnx" => FileIntegrity {
+                size: 10_748_942,
+                sha256: "d5adbd7cc44de800307c89b55dfc3f6aa7888b071c553e367618c563d5f9071e",
+            },
+            "tokens.txt" => FileIntegrity {
+                size: 45_861,
+                sha256: "591d1ef10411dda0bda1d01c3d7f17d3e6b9bdf4127b617186fae724fd1ba254",
+            },
+            _ => return None,
+        };
+        return Some(integrity);
+    }
+    if model == AsrModel::NemotronJaLocal {
+        let integrity = match file_name {
+            "encoder.int8.onnx" => FileIntegrity {
+                size: 620_760_439,
+                sha256: "5e7c309f53020e37313925b15249e80d84a49bb70aaaa4c5b187f6f4b31a7871",
+            },
+            "decoder.onnx" => FileIntegrity {
+                size: 35_273_063,
+                sha256: "f460c20216914d39c21794f2e5a25e973d3668726ed34f845aee9f35500d478f",
+            },
+            "joiner.onnx" => FileIntegrity {
+                size: 13_294_070,
+                sha256: "3bad9d96cab430c7b658730078e86d124a8734d882529acaaf2abe674f012a53",
+            },
+            "tokens.txt" => FileIntegrity {
+                size: 31_243,
+                sha256: "f591d0a853bde0fb99e2784845452652be0d2fe79088b31d58571bf63134a8eb",
+            },
+            _ => return None,
+        };
+        return Some(integrity);
+    }
     if model != AsrModel::NemoParakeetTdtCtc0_6BJa35000Int8 {
         return None;
     }
@@ -371,10 +369,13 @@ pub(crate) fn supertonic_tts_model_base_url(voice: LocalTtsVoice) -> &'static st
 }
 
 pub(crate) fn local_tts_model_required_file_names(voice: LocalTtsVoice) -> Vec<&'static str> {
+    let runtime_files = supertonic_required_files();
     if voice == LocalTtsVoice::Supertonic3OnnxQuantized {
-        return SUPERTONIC3_QUANTIZED_ONNX_TTS_REQUIRED_FILES.to_vec();
+        return runtime_files
+            .chain(SUPERTONIC3_QUANTIZED_DISTRIBUTION_FILES.iter().copied())
+            .collect();
     }
-    SUPERTONIC_ONNX_TTS_REQUIRED_FILES.to_vec()
+    std::iter::once("LICENSE").chain(runtime_files).collect()
 }
 
 // This is a direct, auditable mapping of every file in the immutable release manifest.
@@ -671,16 +672,8 @@ mod tests {
     #[test]
     fn every_nemotron_archive_has_a_pinned_size_and_digest() {
         for model in [
-            AsrModel::NemotronSpeechStreamingEn0_6B80MsInt8,
-            AsrModel::NemotronSpeechStreamingEn0_6B160MsInt8,
-            AsrModel::NemotronSpeechStreamingEn0_6B320MsInt8,
-            AsrModel::NemotronSpeechStreamingEn0_6B560MsInt8,
-            AsrModel::NemotronSpeechStreamingEn0_6B1120MsInt8,
-            AsrModel::Nemotron3_5AsrStreaming0_6B80MsInt8,
-            AsrModel::Nemotron3_5AsrStreaming0_6B160MsInt8,
-            AsrModel::Nemotron3_5AsrStreaming0_6B320MsInt8,
-            AsrModel::Nemotron3_5AsrStreaming0_6B560MsInt8,
-            AsrModel::Nemotron3_5AsrStreaming0_6B1120MsInt8,
+            AsrModel::NemotronSpeechStreamingEn0_6BInt8,
+            AsrModel::Nemotron3_5AsrStreaming0_6BInt8,
         ] {
             let integrity = asr_model_archive_integrity(model)
                 .expect("Nemotron release assets must have an integrity contract");

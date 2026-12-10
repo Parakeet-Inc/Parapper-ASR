@@ -12,6 +12,56 @@ pub use supertonic_onnx::SupertonicOnnxTtsEngine;
 
 use serde::{Deserialize, Serialize};
 
+pub struct SupertonicFiles {
+    pub duration_predictor: &'static str,
+    pub text_encoder: &'static str,
+    pub vector_estimator: &'static str,
+    pub vocoder: &'static str,
+    pub config: &'static str,
+    pub unicode_indexer: &'static str,
+}
+
+pub const SUPERTONIC_FILES: SupertonicFiles = SupertonicFiles {
+    duration_predictor: "onnx/duration_predictor.onnx",
+    text_encoder: "onnx/text_encoder.onnx",
+    vector_estimator: "onnx/vector_estimator.onnx",
+    vocoder: "onnx/vocoder.onnx",
+    config: "onnx/tts.json",
+    unicode_indexer: "onnx/unicode_indexer.json",
+};
+
+pub const SUPERTONIC_STYLE_FILES: &[&str] = &[
+    "voice_styles/F1.json",
+    "voice_styles/F2.json",
+    "voice_styles/F3.json",
+    "voice_styles/F4.json",
+    "voice_styles/F5.json",
+    "voice_styles/M1.json",
+    "voice_styles/M2.json",
+    "voice_styles/M3.json",
+    "voice_styles/M4.json",
+    "voice_styles/M5.json",
+];
+
+#[must_use]
+pub fn supertonic_style_file(speaker_id: Option<i32>) -> &'static str {
+    let index = usize::try_from(speaker_id.unwrap_or(0)).unwrap_or(0);
+    SUPERTONIC_STYLE_FILES[index.min(SUPERTONIC_STYLE_FILES.len() - 1)]
+}
+
+pub fn supertonic_required_files() -> impl Iterator<Item = &'static str> {
+    [
+        SUPERTONIC_FILES.duration_predictor,
+        SUPERTONIC_FILES.text_encoder,
+        SUPERTONIC_FILES.vector_estimator,
+        SUPERTONIC_FILES.vocoder,
+        SUPERTONIC_FILES.config,
+        SUPERTONIC_FILES.unicode_indexer,
+    ]
+    .into_iter()
+    .chain(SUPERTONIC_STYLE_FILES.iter().copied())
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
 pub enum LocalTtsVoice {
     #[serde(rename = "supertonic_2_onnx")]
@@ -35,7 +85,7 @@ impl LocalTtsVoice {
 
     #[must_use]
     pub const fn onnx_file_name(self) -> &'static str {
-        "onnx/duration_predictor.onnx"
+        SUPERTONIC_FILES.duration_predictor
     }
 
     #[must_use]

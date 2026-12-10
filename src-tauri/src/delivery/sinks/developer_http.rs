@@ -2,7 +2,10 @@ use std::{sync::mpsc, thread, time::Duration};
 
 use serde::Serialize;
 
-use crate::{config::DeveloperConnectionMode, delivery::RecognizedTextOutput};
+use crate::{
+    config::{DeveloperConnectionMode, ParapperConfig},
+    delivery::RecognizedTextOutput,
+};
 
 use super::{DispatchContext, RecognizedTextSink};
 
@@ -43,7 +46,8 @@ impl RecognizedTextSink for DeveloperHttpSink {
     }
 
     fn deliver(&self, ctx: &DispatchContext<'_>, output: &RecognizedTextOutput) {
-        if !ctx.config.streaming_recognition.enabled
+        if !ParapperConfig::external_http_supported()
+            || !ctx.config.streaming_recognition.enabled
             || ctx.config.streaming_recognition.mode != DeveloperConnectionMode::Http
             || !ctx
                 .config
@@ -81,10 +85,7 @@ fn build_event(
         output_sequence: source.output_sequence,
         segment_id: source.segment_id,
         previous_segment_id: source.previous_segment_id,
-        source_asr_model: serde_json::to_value(output.source_asr_model)
-            .ok()
-            .and_then(|value| value.as_str().map(str::to_owned))
-            .unwrap_or_else(|| format!("{:?}", output.source_asr_model)),
+        source_asr_model: crate::delivery::router::source_asr_model_id(output),
         source_language: serde_json::to_value(output.source_language)
             .ok()
             .and_then(|value| value.as_str().map(str::to_owned))

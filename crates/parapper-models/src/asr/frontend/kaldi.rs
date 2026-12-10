@@ -11,13 +11,13 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow, bail};
 use realfft::{RealFftPlanner, RealToComplex};
 
-use crate::SAMPLE_RATE_HZ;
+use crate::{SAMPLE_RATE_HZ, asr::contracts::KANARIA};
 
 const FFT_SIZE: usize = 512;
 const FRAME_LENGTH: usize = 400;
 const FRAME_SHIFT: usize = 160;
 const FIRST_FRAME_OFFSET: isize = -120;
-const MEL_BINS: usize = 80;
+const MEL_BINS: usize = KANARIA.feature_bins;
 const LOW_FREQ: f32 = 20.0;
 const HIGH_FREQ: f32 = 7_600.0;
 const PREEMPHASIS: f32 = 0.97;

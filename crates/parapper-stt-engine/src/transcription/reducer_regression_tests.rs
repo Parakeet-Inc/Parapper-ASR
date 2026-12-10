@@ -110,8 +110,7 @@ mod tests {
     #[test]
     fn stale_request_accepts_configured_split_route_over_existing_turn_route() {
         let interim_route = RecognitionRoute::from_model(AsrModel::NemoParakeetTdt0_6BV2Int8);
-        let final_route =
-            RecognitionRoute::from_model(AsrModel::NemotronSpeechStreamingEn0_6B160MsInt8);
+        let final_route = RecognitionRoute::from_model(AsrModel::NemotronSpeechStreamingEn0_6BInt8);
         let request = asr_request(AsrTaskKind::CompletionCheck, final_route, None, 0..10);
 
         assert!(!is_stale_asr_request(
@@ -130,8 +129,7 @@ mod tests {
 
     #[test]
     fn stale_request_accepts_configured_split_route_before_turn_route_exists() {
-        let split_route =
-            RecognitionRoute::from_model(AsrModel::Nemotron3_5AsrStreaming0_6B160MsInt8);
+        let split_route = RecognitionRoute::from_model(AsrModel::Nemotron3_5AsrStreaming0_6BInt8);
         let request = asr_request(AsrTaskKind::InterimDisplay, split_route, None, 0..10);
 
         assert!(!is_stale_asr_request(
@@ -383,7 +381,7 @@ mod tests {
             audio,
             vad_results,
             close_reason: Some(SegmentCloseReason::EndSilenceReached),
-            queued_at: std::time::Instant::now(),
+            queued_at: web_time::Instant::now(),
             created_at_frame: VadFrameIndex(1),
         }
     }

@@ -1,5 +1,25 @@
-use super::*;
+use std::fs;
+
+use parapper_models::asr::AsrTranscript;
+use parapper_stt_engine::{
+    TurnId,
+    transcription::{route::RecognitionRoute, task::AsrTaskKind},
+    turn::TurnDecision,
+};
 use tauri::Manager as _;
+
+use super::{
+    corpus::{
+        FleursPart, diagnostic_models_root, push_fleurs_speech_chunks, push_silence_chunks,
+        read_pcm16_wav_mono_f32, test_env_path,
+    },
+    fixtures::{PhraseOutputSnapshot, RecognitionSessionTestBuilder, fixed_vad_frame, vad},
+    tauri_test_handle,
+};
+use crate::{
+    config::{AsrModel, ParapperConfig, TurnDetector},
+    recognition::{RecognitionDriver, RecognitionDriverHandle, replay_vad_frames_for_runtime},
+};
 
 #[test]
 #[ignore = "diagnostic: loads production model resources and prints startup load timings"]
@@ -316,7 +336,7 @@ fn fleurs_r_alternating_languages_keep_detected_language_route_and_output_consis
         });
         assert!(latest.is_final);
         assert_eq!(latest.detected_language.as_deref(), Some(expected_language));
-        assert_eq!(latest.source_asr_model, request.route.model);
+        assert_eq!(latest.source_asr_model, request.route.model());
         assert_eq!(latest.source_language, request.route.language);
         assert!(
             latest.text.starts_with(&display_text),

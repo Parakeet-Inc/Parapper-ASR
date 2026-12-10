@@ -3,10 +3,7 @@ import { expect, it } from "vitest";
 import { frontendPreviewEvents } from "./fixtures";
 import { upsertRecognizedText } from "./recognized-text";
 import { upsertTranslatedText } from "./translated-text";
-import type {
-  RecognizedTextEvent,
-  TranslationTextEvent,
-} from "../../lib/types";
+import type { RecognizedTextEvent, TranslationTextEvent } from "../types";
 
 const firstRecognizedEvent = () => {
   const event = frontendPreviewEvents.find(

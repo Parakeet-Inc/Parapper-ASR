@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { configStateReducer, initialConfigState } from "./reducer";
-import type { ParapperConfig } from "../../lib/types";
+import type { ParapperConfig } from "../types";
 
 const config = (asrNumThreads: number) =>
   ({ asr_num_threads: asrNumThreads }) as ParapperConfig;

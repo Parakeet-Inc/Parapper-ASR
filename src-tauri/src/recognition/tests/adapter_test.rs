@@ -1,5 +1,18 @@
 // Desktop port wiring only. ASR execution policy is tested by parapper-stt-engine.
-use super::*;
+use parapper_models::asr::AsrTranscript;
+use parapper_stt_engine::{
+    SegmentId, TurnId,
+    transcription::{
+        route::RecognitionRoute,
+        task::{
+            AsrRequest, AsrRequestId, AsrResult, AsrResultStatus, AsrTarget, AsrTaskKind,
+            AudioRange, GlobalSampleIndex, TurnRevision, VadFrameIndex,
+        },
+    },
+};
+
+use super::fixtures::{OutputSnapshot, RecognitionSessionTestBuilder, vad};
+use crate::{config::AsrModel, recognition::SegmentCloseReason};
 
 #[test]
 fn completed_interim_result_from_asr_port_is_forwarded_to_runtime_output() {

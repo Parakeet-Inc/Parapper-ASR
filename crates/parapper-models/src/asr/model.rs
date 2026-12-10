@@ -14,32 +14,20 @@ pub enum AsrModel {
     #[serde(rename = "reazonspeech_k2_v2")]
     #[default]
     ReazonSpeechK2V2,
+    #[serde(rename = "kanaria_ja_local")]
+    KanariaJaLocal,
     #[serde(rename = "nemo_parakeet_tdt_ctc_0_6b_ja_35000_int8")]
     NemoParakeetTdtCtc0_6BJa35000Int8,
     #[serde(rename = "nemo_parakeet_tdt_0_6b_v2_int8")]
     NemoParakeetTdt0_6BV2Int8,
     #[serde(rename = "nemo_parakeet_tdt_0_6b_v3_int8")]
     NemoParakeetTdt0_6BV3Int8,
-    #[serde(rename = "nemotron_speech_streaming_en_0_6b_80ms_int8")]
-    NemotronSpeechStreamingEn0_6B80MsInt8,
-    #[serde(rename = "nemotron_speech_streaming_en_0_6b_160ms_int8")]
-    NemotronSpeechStreamingEn0_6B160MsInt8,
-    #[serde(rename = "nemotron_speech_streaming_en_0_6b_320ms_int8")]
-    NemotronSpeechStreamingEn0_6B320MsInt8,
-    #[serde(rename = "nemotron_speech_streaming_en_0_6b_560ms_int8")]
-    NemotronSpeechStreamingEn0_6B560MsInt8,
-    #[serde(rename = "nemotron_speech_streaming_en_0_6b_1120ms_int8")]
-    NemotronSpeechStreamingEn0_6B1120MsInt8,
-    #[serde(rename = "nemotron_3_5_asr_streaming_0_6b_80ms_int8")]
-    Nemotron3_5AsrStreaming0_6B80MsInt8,
-    #[serde(rename = "nemotron_3_5_asr_streaming_0_6b_160ms_int8")]
-    Nemotron3_5AsrStreaming0_6B160MsInt8,
-    #[serde(rename = "nemotron_3_5_asr_streaming_0_6b_320ms_int8")]
-    Nemotron3_5AsrStreaming0_6B320MsInt8,
-    #[serde(rename = "nemotron_3_5_asr_streaming_0_6b_560ms_int8")]
-    Nemotron3_5AsrStreaming0_6B560MsInt8,
-    #[serde(rename = "nemotron_3_5_asr_streaming_0_6b_1120ms_int8")]
-    Nemotron3_5AsrStreaming0_6B1120MsInt8,
+    #[serde(rename = "nemotron_speech_streaming_en_0_6b_int8")]
+    NemotronSpeechStreamingEn0_6BInt8,
+    #[serde(rename = "nemotron_3_5_asr_streaming_0_6b_int8")]
+    Nemotron3_5AsrStreaming0_6BInt8,
+    #[serde(rename = "nemotron_ja_local")]
+    NemotronJaLocal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +80,16 @@ impl AsrModel {
                 stream_language: AsrStreamLanguage::None,
                 sort_key: 0,
             },
+            Self::KanariaJaLocal => AsrModelInfo {
+                language: AsrLanguage::Japanese,
+                supported_language_codes: &["ja"],
+                supported_precisions: &[AsrPrecision::Int8Float32],
+                default_precision: AsrPrecision::Int8Float32,
+                implementation: AsrModelImplementation::ReazonSpeechK2,
+                capability: AsrModelCapability::CompletionAndInterim,
+                stream_language: AsrStreamLanguage::None,
+                sort_key: 6,
+            },
             Self::NemoParakeetTdtCtc0_6BJa35000Int8 => AsrModelInfo {
                 language: AsrLanguage::Japanese,
                 supported_language_codes: &["ja"],
@@ -122,11 +120,7 @@ impl AsrModel {
                 stream_language: AsrStreamLanguage::None,
                 sort_key: 3,
             },
-            Self::NemotronSpeechStreamingEn0_6B80MsInt8
-            | Self::NemotronSpeechStreamingEn0_6B160MsInt8
-            | Self::NemotronSpeechStreamingEn0_6B320MsInt8
-            | Self::NemotronSpeechStreamingEn0_6B560MsInt8
-            | Self::NemotronSpeechStreamingEn0_6B1120MsInt8 => AsrModelInfo {
+            Self::NemotronSpeechStreamingEn0_6BInt8 => AsrModelInfo {
                 language: AsrLanguage::English,
                 supported_language_codes: &["en"],
                 supported_precisions: &[AsrPrecision::Int8],
@@ -136,11 +130,7 @@ impl AsrModel {
                 stream_language: AsrStreamLanguage::None,
                 sort_key: 4,
             },
-            Self::Nemotron3_5AsrStreaming0_6B80MsInt8
-            | Self::Nemotron3_5AsrStreaming0_6B160MsInt8
-            | Self::Nemotron3_5AsrStreaming0_6B320MsInt8
-            | Self::Nemotron3_5AsrStreaming0_6B560MsInt8
-            | Self::Nemotron3_5AsrStreaming0_6B1120MsInt8 => AsrModelInfo {
+            Self::Nemotron3_5AsrStreaming0_6BInt8 => AsrModelInfo {
                 language: AsrLanguage::Multilingual,
                 supported_language_codes: NEMOTRON_3_5_LANGUAGE_CODES,
                 supported_precisions: &[AsrPrecision::Int8],
@@ -149,6 +139,16 @@ impl AsrModel {
                 capability: AsrModelCapability::InterimOnly,
                 stream_language: AsrStreamLanguage::Nemotron35Auto,
                 sort_key: 5,
+            },
+            Self::NemotronJaLocal => AsrModelInfo {
+                language: AsrLanguage::Japanese,
+                supported_language_codes: &["ja"],
+                supported_precisions: &[AsrPrecision::Int8],
+                default_precision: AsrPrecision::Int8,
+                implementation: AsrModelImplementation::Nemotron,
+                capability: AsrModelCapability::InterimOnly,
+                stream_language: AsrStreamLanguage::None,
+                sort_key: 7,
             },
         }
     }
@@ -245,6 +245,7 @@ mod tests {
 
     const MODEL_WIRE_CASES: &[(AsrModel, &str)] = &[
         (AsrModel::ReazonSpeechK2V2, "reazonspeech_k2_v2"),
+        (AsrModel::KanariaJaLocal, "kanaria_ja_local"),
         (
             AsrModel::NemoParakeetTdtCtc0_6BJa35000Int8,
             "nemo_parakeet_tdt_ctc_0_6b_ja_35000_int8",
@@ -258,45 +259,14 @@ mod tests {
             "nemo_parakeet_tdt_0_6b_v3_int8",
         ),
         (
-            AsrModel::NemotronSpeechStreamingEn0_6B80MsInt8,
-            "nemotron_speech_streaming_en_0_6b_80ms_int8",
+            AsrModel::NemotronSpeechStreamingEn0_6BInt8,
+            "nemotron_speech_streaming_en_0_6b_int8",
         ),
         (
-            AsrModel::NemotronSpeechStreamingEn0_6B160MsInt8,
-            "nemotron_speech_streaming_en_0_6b_160ms_int8",
+            AsrModel::Nemotron3_5AsrStreaming0_6BInt8,
+            "nemotron_3_5_asr_streaming_0_6b_int8",
         ),
-        (
-            AsrModel::NemotronSpeechStreamingEn0_6B320MsInt8,
-            "nemotron_speech_streaming_en_0_6b_320ms_int8",
-        ),
-        (
-            AsrModel::NemotronSpeechStreamingEn0_6B560MsInt8,
-            "nemotron_speech_streaming_en_0_6b_560ms_int8",
-        ),
-        (
-            AsrModel::NemotronSpeechStreamingEn0_6B1120MsInt8,
-            "nemotron_speech_streaming_en_0_6b_1120ms_int8",
-        ),
-        (
-            AsrModel::Nemotron3_5AsrStreaming0_6B80MsInt8,
-            "nemotron_3_5_asr_streaming_0_6b_80ms_int8",
-        ),
-        (
-            AsrModel::Nemotron3_5AsrStreaming0_6B160MsInt8,
-            "nemotron_3_5_asr_streaming_0_6b_160ms_int8",
-        ),
-        (
-            AsrModel::Nemotron3_5AsrStreaming0_6B320MsInt8,
-            "nemotron_3_5_asr_streaming_0_6b_320ms_int8",
-        ),
-        (
-            AsrModel::Nemotron3_5AsrStreaming0_6B560MsInt8,
-            "nemotron_3_5_asr_streaming_0_6b_560ms_int8",
-        ),
-        (
-            AsrModel::Nemotron3_5AsrStreaming0_6B1120MsInt8,
-            "nemotron_3_5_asr_streaming_0_6b_1120ms_int8",
-        ),
+        (AsrModel::NemotronJaLocal, "nemotron_ja_local"),
     ];
 
     #[test]

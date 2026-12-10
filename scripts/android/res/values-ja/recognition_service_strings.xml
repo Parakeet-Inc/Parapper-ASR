@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="recognition_service_channel">音声認識</string>
+    <string name="recognition_service_running">Parapper が音声認識中</string>
+    <string name="recognition_service_stop">停止</string>
+    <string name="recognition_notification_question">Parapperは認識中はバックグラウンドでも動作します。動作中に通知を送りますか？</string>
+    <string name="recognition_notification_accept">送る</string>
+    <string name="recognition_notification_decline">送らない</string>
+</resources>

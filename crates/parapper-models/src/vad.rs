@@ -12,7 +12,48 @@ use ort::{
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "vad-ort")]
-use crate::{SAMPLE_RATE_HZ, init_onnx_runtime};
+use crate::init_onnx_runtime;
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SileroVadContract {
+    pub filename: &'static str,
+    pub sample_rate_hz: u32,
+    pub chunk_samples: usize,
+    pub context_samples: usize,
+    pub state_shape: [usize; 3],
+    pub audio_input: &'static str,
+    pub rate_input: &'static str,
+    pub state_input: &'static str,
+    pub probability_output: &'static str,
+    pub state_output: &'static str,
+}
+
+impl SileroVadContract {
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub const fn chunk_millis(self) -> u32 {
+        ((self.chunk_samples * 1000) / self.sample_rate_hz as usize) as u32
+    }
+
+    #[must_use]
+    pub const fn input_samples(self) -> usize {
+        self.chunk_samples + self.context_samples
+    }
+}
+
+pub const SILERO: SileroVadContract = SileroVadContract {
+    filename: "silero_vad.onnx",
+    sample_rate_hz: crate::SAMPLE_RATE_HZ,
+    chunk_samples: 512,
+    context_samples: 64,
+    state_shape: [2, 1, 128],
+    audio_input: "input",
+    rate_input: "sr",
+    state_input: "state",
+    probability_output: "output",
+    state_output: "stateN",
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct VadResult {
@@ -29,15 +70,6 @@ pub trait VadEngine: Send {
     fn process(&mut self, samples: &[f32]) -> anyhow::Result<VadResult>;
     fn set_threshold(&mut self, _threshold: f32) {}
 }
-
-#[cfg(feature = "vad-ort")]
-const SILERO_CHUNK_SAMPLES: usize = 512;
-#[cfg(feature = "vad-ort")]
-const SILERO_CONTEXT_SAMPLES: usize = 64;
-#[cfg(feature = "vad-ort")]
-const SILERO_INPUT_SAMPLES: usize = SILERO_CONTEXT_SAMPLES + SILERO_CHUNK_SAMPLES;
-#[cfg(feature = "vad-ort")]
-const SILERO_STATE_LEN: usize = 2 * 128;
 
 #[cfg(feature = "vad-ort")]
 pub struct OnnxRuntimeSileroVadEngine {
@@ -70,8 +102,8 @@ impl OnnxRuntimeSileroVadEngine {
 
         Ok(Self {
             session,
-            state: vec![0.0; SILERO_STATE_LEN],
-            context: vec![0.0; SILERO_CONTEXT_SAMPLES],
+            state: vec![0.0; SILERO.state_shape.into_iter().product()],
+            context: vec![0.0; SILERO.context_samples],
             threshold,
         })
     }
@@ -87,40 +119,55 @@ impl VadEngine for OnnxRuntimeSileroVadEngine {
             });
         }
 
-        let mut chunk = [0.0; SILERO_CHUNK_SAMPLES];
-        let copy_len = samples.len().min(SILERO_CHUNK_SAMPLES);
+        let mut chunk = [0.0; SILERO.chunk_samples];
+        let copy_len = samples.len().min(SILERO.chunk_samples);
         chunk[..copy_len].copy_from_slice(&samples[..copy_len]);
 
-        let mut input_samples = Vec::with_capacity(SILERO_INPUT_SAMPLES);
+        let mut input_samples = Vec::with_capacity(SILERO.input_samples());
         input_samples.extend_from_slice(&self.context);
         input_samples.extend_from_slice(&chunk);
 
         let input = TensorRef::from_array_view((
-            [1_usize, SILERO_INPUT_SAMPLES],
+            [1_usize, SILERO.input_samples()],
             input_samples.as_slice(),
         ))?;
-        let sr = Tensor::from_array(((), vec![i64::from(SAMPLE_RATE_HZ)]))?;
-        let state = TensorRef::from_array_view(([2_usize, 1, 128], self.state.as_slice()))?;
+        let sr = Tensor::from_array(((), vec![i64::from(SILERO.sample_rate_hz)]))?;
+        let state = TensorRef::from_array_view((SILERO.state_shape, self.state.as_slice()))?;
 
         let outputs = self.session.run(inputs![
-            "input" => input,
-            "sr" => sr,
-            "state" => state,
+            SILERO.audio_input => input,
+            SILERO.rate_input => sr,
+            SILERO.state_input => state,
         ])?;
 
-        let (_, out) = outputs[0].try_extract_tensor::<f32>()?;
-        let (_, state_out) = outputs[1].try_extract_tensor::<f32>()?;
+        let (_, out) = outputs
+            .get(SILERO.probability_output)
+            .ok_or_else(|| anyhow!("Silero did not return its speech probability"))?
+            .try_extract_tensor::<f32>()?;
+        let (state_shape, state_out) = outputs
+            .get(SILERO.state_output)
+            .ok_or_else(|| anyhow!("Silero did not return its recurrent state"))?
+            .try_extract_tensor::<f32>()?;
 
-        if state_out.len() == self.state.len() {
-            self.state.copy_from_slice(state_out);
+        let [probability] = out else {
+            return Err(anyhow!("Silero did not return a single speech probability"));
+        };
+        if !state_shape
+            .iter()
+            .map(|axis| usize::try_from(*axis).ok())
+            .eq(SILERO.state_shape.into_iter().map(Some))
+        {
+            return Err(anyhow!(
+                "Silero returned an unexpected recurrent state shape"
+            ));
         }
+        self.state.copy_from_slice(state_out);
         self.context
-            .copy_from_slice(&chunk[SILERO_CHUNK_SAMPLES - SILERO_CONTEXT_SAMPLES..]);
+            .copy_from_slice(&chunk[SILERO.chunk_samples - SILERO.context_samples..]);
 
-        let probability = out.first().copied().unwrap_or(0.0);
         Ok(VadResult {
-            probability,
-            is_speech: probability > self.threshold,
+            probability: *probability,
+            is_speech: *probability > self.threshold,
         })
     }
 

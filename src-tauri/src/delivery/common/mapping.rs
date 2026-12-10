@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use crate::config::{
-    AsrLanguage, AsrModel, LocalTranslationModel, SpeechBackend, SpeechMapping, SpeechSourceKind,
+    AsrLanguage, LocalTranslationModel, SpeechBackend, SpeechMapping, SpeechSourceKind,
     TranslationBackend, TranslationLanguage, TranslationMapping,
     translation_language_from_asr_language,
 };
@@ -27,14 +27,14 @@ impl TranslationTarget {
 
 #[derive(Clone, Copy)]
 pub(crate) enum SpeechTextSource<'a> {
-    Recognition,
+    Recognition { language: Option<&'a str> },
     Translation { target_lang: &'a str },
 }
 
 pub(crate) fn speech_mapping_matches(
     mapping: &SpeechMapping,
     source: SpeechTextSource<'_>,
-    source_asr_model: AsrModel,
+    source_id: &str,
 ) -> bool {
     if mapping.muted {
         return false;
@@ -44,30 +44,32 @@ pub(crate) fn speech_mapping_matches(
         SpeechBackend::LocalTts if mapping.local_tts_voice.is_none() => return false,
         _ => {}
     }
-    let source_kind_matches = match source {
-        SpeechTextSource::Recognition => {
+    if !mapping.input_source.matches(source_id) {
+        return false;
+    }
+    match source {
+        SpeechTextSource::Recognition { language } => {
             mapping.source_kind == SpeechSourceKind::Recognition
-                && mapping
-                    .source_asr_model
-                    .is_none_or(|model| model == source_asr_model)
+                && mapping.source_lang.as_deref().is_none_or(|expected| {
+                    language.is_some_and(|language| {
+                        primary_language(expected).eq_ignore_ascii_case(primary_language(language))
+                    })
+                })
         }
         SpeechTextSource::Translation { target_lang } => {
             mapping.source_kind == SpeechSourceKind::Translation
-                && mapping
-                    .target_lang
-                    .as_deref()
-                    .is_some_and(|mapping_target| mapping_target == target_lang)
+                && mapping.target_lang.as_deref() == Some(target_lang)
         }
-    };
-    if !source_kind_matches {
-        return false;
     }
-    true
+}
+
+fn primary_language(code: &str) -> &str {
+    code.trim().split(['-', '_']).next().unwrap_or_default()
 }
 
 pub(crate) fn translation_targets_for_mappings(
     mappings: &[TranslationMapping],
-    source_asr_model: AsrModel,
+    source_id: &str,
     source_language: AsrLanguage,
     detected_language: Option<&str>,
 ) -> Vec<TranslationTarget> {
@@ -81,11 +83,7 @@ pub(crate) fn translation_targets_for_mappings(
     let mut seen = HashSet::new();
     mappings
         .iter()
-        .filter(|mapping| {
-            mapping
-                .source_asr_model
-                .is_none_or(|model| model == source_asr_model)
-        })
+        .filter(|mapping| mapping.input_source.matches(source_id))
         .filter(|mapping| mapping.source_lang == source_lang)
         .filter(|mapping| mapping.target_lang != source_lang)
         .map(|mapping| TranslationTarget {

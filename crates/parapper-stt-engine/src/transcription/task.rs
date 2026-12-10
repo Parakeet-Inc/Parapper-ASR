@@ -1,4 +1,4 @@
-use parapper_models::asr::{AsrModel, AsrTranscript};
+use parapper_models::asr::{AsrModelConfig, AsrTranscript};
 
 use crate::{
     SegmentId, SourceSessionKey, TurnId, VadResult, transcription::route::RecognitionRoute,
@@ -34,16 +34,16 @@ impl From<TurnId> for AsrTurnTarget {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AsrStreamingSessionKey {
-    pub model: AsrModel,
+    pub model_config: AsrModelConfig,
     pub segment_id: Option<SegmentId>,
     pub source_session: SourceSessionKey,
 }
 
 impl AsrStreamingSessionKey {
     #[must_use]
-    pub fn new(model: AsrModel, segment_id: Option<SegmentId>) -> Self {
+    pub fn new(model_config: AsrModelConfig, segment_id: Option<SegmentId>) -> Self {
         Self {
-            model,
+            model_config,
             segment_id,
             source_session: SourceSessionKey::legacy_single_source(0),
         }
@@ -51,12 +51,12 @@ impl AsrStreamingSessionKey {
 
     #[must_use]
     pub fn for_source(
-        model: AsrModel,
+        model_config: AsrModelConfig,
         segment_id: Option<SegmentId>,
         source_session: SourceSessionKey,
     ) -> Self {
         Self {
-            model,
+            model_config,
             segment_id,
             source_session,
         }
@@ -186,7 +186,7 @@ pub struct AsrRequest {
     /// Scheduling metadata only: never use this clock for Turn boundaries or
     /// silence timeouts, which are driven by audio frames. Preserve it when
     /// promoting a completion request to full-turn rerecognition.
-    pub queued_at: std::time::Instant,
+    pub queued_at: web_time::Instant,
     pub created_at_frame: VadFrameIndex,
 }
 
@@ -230,7 +230,7 @@ impl AsrRequest {
     #[must_use]
     pub fn streaming_session_key(&self) -> AsrStreamingSessionKey {
         AsrStreamingSessionKey::for_source(
-            self.route.model,
+            self.route.model_config(),
             self.target.last_segment_id,
             self.target.source_session.clone(),
         )
@@ -239,6 +239,8 @@ impl AsrRequest {
 
 #[cfg(test)]
 mod tests {
+    use parapper_models::asr::AsrModel;
+
     use super::*;
 
     #[test]
@@ -267,13 +269,13 @@ mod tests {
             source_audio: vec![0.0; 10],
             source_vad_results: Vec::new(),
             close_reason: None,
-            queued_at: std::time::Instant::now(),
+            queued_at: web_time::Instant::now(),
             created_at_frame: VadFrameIndex(1),
         };
 
         assert_eq!(
             request.streaming_session_key(),
-            AsrStreamingSessionKey::new(route.model, Some(SegmentId(4)))
+            AsrStreamingSessionKey::new(route.model_config(), Some(SegmentId(4)))
         );
     }
 
@@ -300,7 +302,7 @@ mod tests {
             source_audio: vec![0.0; 10],
             source_vad_results: Vec::new(),
             close_reason: None,
-            queued_at: std::time::Instant::now(),
+            queued_at: web_time::Instant::now(),
             created_at_frame: VadFrameIndex(1),
         };
         let key_a = source_a.streaming_session_key();

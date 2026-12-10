@@ -1,7 +1,7 @@
 import { Anchor } from "@mantine/core";
 import type React from "react";
 
-import { notificationColor } from "../../lib/theme";
+import { notificationColor } from "./theme";
 
 export const ExternalLink: React.FC<{
   href: string;

@@ -20,16 +20,18 @@ native-models = [
     "vad-ort",
 ]
 native-ort = ["dep:ort"]
+asr-frontend = ["dep:realfft"]
 asr-ort = [
     "native-ort",
-    "dep:onnx-protobuf",
+    "asr-frontend",
     "dep:protobuf",
-    "dep:realfft",
+    "dep:protobuf-codegen",
     "dep:serde_json",
 ]
 mt-ort = ["native-ort", "dep:tokenizers"]
-nc-ort = ["native-ort", "dep:num-complex", "dep:realfft"]
-td-morph = ["dep:vibrato-rkyv"]
+nc-ort = ["native-ort", "nc-frontend"]
+nc-frontend = ["dep:num-complex", "dep:realfft"]
+td-morph = ["dep:vibrato-rkyv", "dep:vibrato"]
 td-namo-ort = ["native-ort", "dep:tokenizers"]
 tts-supertonic-ort = [
     "native-ort",
@@ -45,9 +47,7 @@ real-asr-tests = ["asr-ort"]
 anyhow.workspace = true
 ndarray = { version = "0.17.2", optional = true }
 num-complex = { version = "0.4.6", optional = true }
-onnx-protobuf = { version = "0.2.3", optional = true }
-ort = { version = "=2.0.0-rc.12", features = ["load-dynamic"], optional = true }
-protobuf = { version = "=3.4.0", optional = true }
+protobuf = { version = "=3.7.2", optional = true }
 rand = { version = "0.9.0", optional = true }
 realfft = { version = "3.5.0", optional = true }
 regex = { version = "1.10", optional = true }
@@ -55,7 +55,22 @@ serde.workspace = true
 serde_json = { workspace = true, optional = true }
 tokenizers = { version = "=0.22.2", default-features = false, features = ["onig"], optional = true }
 unicode-normalization = "0.1"
-vibrato-rkyv = { version = "0.7.8", default-features = false, features = ["legacy"], optional = true }
+
+[build-dependencies]
+# The generated code requires the exact same version of the protobuf runtime.
+protobuf-codegen = { version = "=3.7.2", optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+ort = { version = "=2.0.0-rc.12", features = ["load-dynamic"], optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "tracing", "load-dynamic", "api-24"], optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+vibrato-rkyv = { version = "0.7.8", default-features = false, features = ["legacy"], optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+vibrato = { version = "=0.5.2", default-features = false, optional = true }

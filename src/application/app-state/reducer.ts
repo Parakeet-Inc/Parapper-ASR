@@ -4,7 +4,7 @@ import type {
   ParapperErrorPayload,
   RecognitionStatus,
   VadStateEvent,
-} from "../../lib/types";
+} from "../types";
 
 export type RuntimeState = {
   status: RecognitionStatus;

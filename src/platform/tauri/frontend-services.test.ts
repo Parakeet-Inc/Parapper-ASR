@@ -1,10 +1,34 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { createTauriFrontendServices } from "./frontend-services";
+import {
+  createTauriFrontendServices,
+  desktopCapabilities,
+} from "./frontend-services";
 import type { FrontendEvent } from "../../application/frontend-services";
-import type { ParapperConfig } from "../../lib/types";
+import type { ParapperConfig } from "../../application/types";
 
 describe("Tauri frontend services", () => {
+  it("uses Android controls even when an Android WebView reports a desktop user agent", () => {
+    vi.stubEnv("TAURI_ENV_PLATFORM", "android");
+    vi.stubGlobal("navigator", {
+      platform: "Linux",
+      userAgent: "Mozilla/5.0 (X11; Linux aarch64) Chrome/140.0",
+    });
+    try {
+      expect(desktopCapabilities()).toMatchObject({
+        mobile: true,
+        systemAudioPermission: false,
+        externalConnectionProbe: false,
+        speechControl: false,
+        localTranslationServer: false,
+      });
+      expect(createTauriFrontendServices().lanCaptionSender).toBeDefined();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("keeps command names, payloads, and event channels inside the platform adapter", async () => {
     const calls: { command: string; args?: Record<string, unknown> }[] = [];
     const handlers = new Map<string, (event: { payload: unknown }) => void>();

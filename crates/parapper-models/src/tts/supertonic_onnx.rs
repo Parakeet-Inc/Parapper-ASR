@@ -19,7 +19,10 @@ use regex::Regex;
 use serde::Deserialize;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::init_onnx_runtime;
+use crate::{
+    init_onnx_runtime,
+    tts::{SUPERTONIC_FILES, supertonic_style_file},
+};
 
 const TOTAL_STEP: usize = 5;
 const SPEED: f32 = 1.05;
@@ -51,7 +54,7 @@ pub struct SupertonicOnnxTtsEngine {
     text_encoder: Session,
     vector_estimator: Session,
     vocoder: Session,
-    voice_styles_dir: PathBuf,
+    model_dir: PathBuf,
     speaker_id: Option<i32>,
     style: Style,
     supported_languages: &'static [&'static str],
@@ -110,31 +113,32 @@ impl SupertonicOnnxTtsEngine {
         supported_languages: &'static [&'static str],
     ) -> Result<Self> {
         init_onnx_runtime();
-        let onnx_dir = model_dir.join("onnx");
-        let config = load_config(&onnx_dir)?;
-        let text_processor = UnicodeProcessor::new(&onnx_dir.join("unicode_indexer.json"))?;
-        let voice_style_path = model_dir
-            .join("voice_styles")
-            .join(voice_style_file_name(speaker_id));
+        let config = load_config(model_dir)?;
+        let text_processor =
+            UnicodeProcessor::new(&model_dir.join(SUPERTONIC_FILES.unicode_indexer))?;
+        let voice_style_path = model_dir.join(supertonic_style_file(speaker_id));
         let style = load_voice_style(&voice_style_path)?;
         let sample_rate = config.ae.sample_rate;
         Ok(Self {
             config,
             text_processor,
             duration_predictor: load_session(
-                &onnx_dir.join("duration_predictor.onnx"),
+                &model_dir.join(SUPERTONIC_FILES.duration_predictor),
                 SupertonicComponent::DurationPredictor,
             )?,
             text_encoder: load_session(
-                &onnx_dir.join("text_encoder.onnx"),
+                &model_dir.join(SUPERTONIC_FILES.text_encoder),
                 SupertonicComponent::TextEncoder,
             )?,
             vector_estimator: load_session(
-                &onnx_dir.join("vector_estimator.onnx"),
+                &model_dir.join(SUPERTONIC_FILES.vector_estimator),
                 SupertonicComponent::VectorEstimator,
             )?,
-            vocoder: load_session(&onnx_dir.join("vocoder.onnx"), SupertonicComponent::Vocoder)?,
-            voice_styles_dir: model_dir.join("voice_styles"),
+            vocoder: load_session(
+                &model_dir.join(SUPERTONIC_FILES.vocoder),
+                SupertonicComponent::Vocoder,
+            )?,
+            model_dir: model_dir.to_path_buf(),
             speaker_id,
             style,
             supported_languages,
@@ -146,11 +150,7 @@ impl SupertonicOnnxTtsEngine {
         if self.speaker_id == speaker_id {
             return Ok(());
         }
-        self.style = load_voice_style(
-            &self
-                .voice_styles_dir
-                .join(voice_style_file_name(speaker_id)),
-        )?;
+        self.style = load_voice_style(&self.model_dir.join(supertonic_style_file(speaker_id)))?;
         self.speaker_id = speaker_id;
         Ok(())
     }
@@ -312,8 +312,8 @@ impl UnicodeProcessor {
     }
 }
 
-fn load_config(onnx_dir: &Path) -> Result<SupertonicConfig> {
-    let path = onnx_dir.join("tts.json");
+fn load_config(model_dir: &Path) -> Result<SupertonicConfig> {
+    let path = model_dir.join(SUPERTONIC_FILES.config);
     let reader = BufReader::new(
         File::open(&path).with_context(|| format!("Failed to open {}", path.display()))?,
     );
@@ -519,21 +519,6 @@ fn normalize_language(
         }
     } else {
         "en"
-    }
-}
-
-fn voice_style_file_name(speaker_id: Option<i32>) -> &'static str {
-    match speaker_id.unwrap_or(0).clamp(0, 9) {
-        0 => "F1.json",
-        1 => "F2.json",
-        2 => "F3.json",
-        3 => "F4.json",
-        4 => "F5.json",
-        5 => "M1.json",
-        6 => "M2.json",
-        7 => "M3.json",
-        8 => "M4.json",
-        _ => "M5.json",
     }
 }
 

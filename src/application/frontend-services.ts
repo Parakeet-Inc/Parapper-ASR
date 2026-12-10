@@ -1,5 +1,6 @@
 import type {
   AsrMissingEvent,
+  AsrModel,
   AudioDeviceInfo,
   ConfigPreset,
   ConnectionStateEvent,
@@ -16,7 +17,7 @@ import type {
   TranslationHttpListenerStatus,
   TranslationTextEvent,
   VadStateEvent,
-} from "../lib/types";
+} from "./types";
 
 export type Unsubscribe = () => void;
 
@@ -41,15 +42,44 @@ export interface ConfigService {
 
 export interface RecognitionControlService {
   status(): Promise<RecognitionStatus>;
-  start(): Promise<RecognitionStatus>;
+  start(beforeStart?: () => Promise<void>): Promise<RecognitionStatus>;
   stop(): Promise<RecognitionStatus>;
+  openMicrophonePermissionSettings?(): Promise<void>;
 }
 
 export interface FrontendEventService {
   subscribe(listener: (event: FrontendEvent) => void): Promise<Unsubscribe>;
 }
 
+export type BrowserModeId = "ja-simple" | "ja-streaming";
+
+export type BrowserModeOption = {
+  id: BrowserModeId;
+  selected: boolean;
+  models: AsrModel[];
+  totalBytes: number;
+  downloadBytes: number;
+};
+
+export type BrowserModelDownloadProgress = {
+  phase: "downloading" | "preparing";
+  receivedBytes: number;
+  totalBytes: number;
+};
+
+export interface BrowserModelService {
+  list(): Promise<BrowserModeOption[]>;
+  deleteStoredModels(): Promise<ModelStatus>;
+  select(
+    mode: BrowserModeId,
+    signal: AbortSignal,
+    onProgress: (progress: BrowserModelDownloadProgress) => void,
+  ): Promise<ModelStatus>;
+}
+
 export interface ModelService {
+  browser?: BrowserModelService;
+
   status(): Promise<ModelStatus>;
   hasAnyInstalled(): Promise<boolean>;
   download(config: ParapperConfig): Promise<ModelStatus>;
@@ -121,7 +151,41 @@ export interface SystemIntegrationService {
   loadRustLicenses(): Promise<RustLicensesDocument>;
 }
 
+export type LanCaptionReceiverState = {
+  profile_id: string;
+  running: boolean;
+  connected: boolean;
+};
+
 export type FrontendServices = {
+  lanCaptionReceiver?: {
+    start(
+      profileId: string,
+      bindIp: string,
+      browserUrl: string | null,
+    ): Promise<{
+      qr_path: string;
+      qr_size: number;
+      address: string;
+      valid_for_ms: number;
+    }>;
+    stop(profileId: string): Promise<void>;
+    status(profileId: string): Promise<LanCaptionReceiverState>;
+    subscribe(
+      listener: (state: LanCaptionReceiverState) => void,
+    ): Promise<Unsubscribe>;
+  };
+  lanCaptionSender?: {
+    scanAndConnect(
+      name: string,
+      color: import("./types").SttProfileDisplayColor,
+      scannerPrompt: string,
+    ): Promise<void>;
+    connected(): Promise<boolean>;
+    updateProfile(profile: import("./types").LanChildProfile): Promise<boolean>;
+    disconnect(): Promise<void>;
+    subscribe(listener: (connected: boolean) => void): Promise<Unsubscribe>;
+  };
   config: ConfigService;
   recognition: RecognitionControlService;
   events: FrontendEventService;
@@ -136,6 +200,8 @@ export type FrontendServices = {
 };
 
 export type FrontendCapabilities = {
+  browser?: boolean;
+  mobile?: boolean;
   localAudioDevices: boolean;
   outputAudioDevices: boolean;
   modelManagement: boolean;

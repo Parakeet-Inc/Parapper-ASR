@@ -158,7 +158,7 @@ impl RecognitionDriver {
                     previous_segment_id,
                 } => {
                     self.runtime.pending.turn_check = Some(PendingTurnCheck {
-                        queued_at: std::time::Instant::now(),
+                        queued_at: web_time::Instant::now(),
                         previous_segment_id,
                         activity_epoch: self.runtime.activity.segment_activity_epoch,
                     });

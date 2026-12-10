@@ -9,7 +9,7 @@ Parapper の開発手順、再現テスト、モック、lint、配布、モデ�
 
 基準となるtoolchainは、Node.js 22.18以上、pnpm 9、Rust 1.90です。Node.jsの下限はcspell 10の実行条件です。Rustのversionはリポジトリ直下の [`rust-toolchain.toml`](../../rust-toolchain.toml) と `Cargo.toml` を正とします。OSごとのsystem dependencyは [Tauri v2 prerequisites](https://v2.tauri.app/start/prerequisites/) を導入してください。
 
-`pnpm build`はRust依存licenseも生成するため、CIと同じ`cargo-about`を先に導入します。以下はリポジトリrootで実行します。
+`pnpm build`はRust依存licenseも生成するため、先に`cargo-about` 0.6.6を導入します。CIは公式Releaseからビルド済みバイナリを取得します。以下のローカル開発用コマンドはリポジトリrootで実行します。
 
 ```powershell
 rustup toolchain install 1.90.0 --component rustfmt,clippy
@@ -80,7 +80,7 @@ cargo run -p parapper-diagnostics --bin replay_mock_recognition -- --port 18080 
 テストの配置目安:
 
 - YNC プラグイン HTTP の送信形式、フォールバック禁止、遅い読み上げレスポンスの切り分け: [src-tauri/src/connect/ync/tests.rs](../../src-tauri/src/connect/ync/tests.rs)
-- 認識結果から NEO/翻訳/読み上げへ配送する条件、連続発話、Namo 中途確定の回帰: [src-tauri/src/delivery/tests.rs](../../src-tauri/src/delivery/tests.rs)
+- 認識結果から NEO/翻訳/読み上げへ配送する条件、連続発話、Namo 中途確定の回帰: [src-tauri/src/delivery/tests/](../../src-tauri/src/delivery/tests/)
 - ASR入力、request/result workflow、streaming lifecycle: [crates/parapper-stt-engine/src](../../crates/parapper-stt-engine/src)
 - VAD/Turn Detectorの区切り、完了、再開時のevent順序: [core_regression_tests](../../crates/parapper-stt-engine/src/core_regression_tests)
 - desktopのmodel構築、worker、shutdown、Tauri event接続: [src-tauri/src/recognition](../../src-tauri/src/recognition)
@@ -115,7 +115,7 @@ workspace の `[lints.clippy]` で `pedantic = "warn"` を有効化している�
 
 ## ビルドと配布
 
-公開workflowが生成する配布物はWindows x64 MSIです。ローカルでMSIを作る前に、CIと同じMicrosoft公式ONNX Runtime 1.24.4のDLLを配置します。
+GitHub Releaseに添付する配布物はWindows x64 MSIです。ローカルでMSIを作る前に、CIと同じMicrosoft公式ONNX Runtime 1.24.4のDLLを配置します。
 
 ```powershell
 $runtimeDir = "onnxruntime-win-x64-1.24.4"
@@ -129,12 +129,7 @@ pnpm build:msi
 
 `target/onnxruntime-prebuilt/onnxruntime-win-x64-1.24.4/lib`が存在しないままbundleすると、実行に必要なDLLがMSIへ含まれません。公開workflowでは公式release assetのsizeとSHA-256に加え、`onnxruntime.dll`と`onnxruntime_providers_shared.dll`も個別に検証します。
 
-GitHub Actions の `Build` workflow は、`main` へのpush、pull request、手動実行ではMSIをActions artifactとして保存します。`v*` tagをpushした場合はGitHub Releaseを作成し、生成したMSIを添付します。
-
-```powershell
-git tag vX.Y.Z
-git push origin vX.Y.Z
-```
+GitHub Actionsの`Build` workflowは、pull requestを開いたとき、再オープンしたとき、またはオープン中のpull requestのブランチを更新したときにMSIを作り、ActionsのArtifactsに保存します。Actionsの「Run workflow」から対象ブランチを選び、手動でも実行できます。配布時は対象バージョンのMSIをGitHub Releaseに添付します。
 
 macOS向けのコードと`.app` bundle設定はありますが、公開workflowはmacOS artifactを生成しません。Apple Siliconでは、Microsoft公式ONNX Runtime 1.24.4のarm64 dylibを取得してから次の順でsource buildします。
 
@@ -149,6 +144,37 @@ pnpm tauri build --config src-tauri/tauri.macos.conf.json
 ```
 
 `ONNXRUNTIME_PREBUILT_DIR`は[`scripts/prepare-macos-runtime.sh`](../../scripts/prepare-macos-runtime.sh)に公式packageの配置先を伝えます。最後のコマンドは[`src-tauri/tauri.macos.conf.json`](../../src-tauri/tauri.macos.conf.json)に従って`.app`を生成します。署名とnotarizationはこの手順に含みません。YNC本体・pluginとVRChat OSCQueryの連携はmacOSでは無効で、翻訳と読み上げにはローカルbackendを使用します。
+
+### Android APKのローカルビルド
+
+WindowsでJDK、Android SDK、NDKを用意し、以下を実行します。SDKの場所は `ANDROID_HOME`、NDKの場所は `NDK_HOME` で指定できます。対応端末はAndroid 14（API 34）以降のarm64です。 [TauriのAndroid開発環境](https://v2.tauri.app/start/prerequisites/#android)
+
+```powershell
+pnpm install --frozen-lockfile
+pnpm android:init --ci
+pnpm android:check --locked
+pnpm android:apk
+```
+
+APKは `src-tauri/gen/android/app/build/outputs/apk/` 以下に生成されます。
+
+| コマンド | APK | 出力ファイル |
+| --- | --- | --- |
+| `pnpm android:apk` | 署名済みデバッグ版 | `universal/debug/app-universal-debug.apk` |
+| `pnpm android:apk:release` | デバッグ鍵で署名した検証用リリース版 | `universal/release/app-universal-release-local.apk` |
+| `pnpm android:build` | 未署名のリリース版 | `universal/release/app-universal-release-unsigned.apk` |
+
+初回は `pnpm android:apk` でローカルのデバッグ鍵を作成します。署名済みのAPKを端末に転送して開くと、インストールできます。端末に求められたら、ファイルを開くアプリに「この提供元からのアプリを許可」を設定します。同じアプリを上書き更新するには、既存のAPKと同じ鍵で署名してください。一般配布用のAPKには配布用の署名鍵を使います。 [Androidの署名仕様](https://developer.android.com/studio/publish/app-signing)
+
+スマートフォン、タブレット、Android TVでは、同じスマートフォン向け画面を表示します。認識の「スタート」を押すたびにマイク権限を確認します。Androidが許可ダイアログを表示できない場合は、「アプリの設定を開く」からマイクを許可して、もう一度スタートを押してください。
+
+モデルとログはクラウドバックアップと端末間転送の対象外です。Androidではアプリ画面で認識を開始すると、マイク用フォアグラウンドサービスにより、ホームや別のアプリに移動しても認識が続きます。Android 13以降では通知の要否を確認し、「送る」を選んだ場合にAndroidの通知許可を求めます。許可されると通知欄に認識中の状態と最新の確定文の冒頭を表示し、ロック画面では状態だけを表示します。通知を拒否した場合も認識は続きます。認識を停止するか、履歴からParapperのタスクを閉じるとサービスも終了します。
+
+### GitHub ActionsでAndroid APKを作る
+
+`Android APK` workflowも`Build`と同じpull requestイベントで実行します。Ubuntuでarm64の署名済みデバッグAPKをビルドし、実行結果のArtifactsに保存します。Actionsの「Run workflow」から手動実行する場合は、`debug`（署名済みデバッグAPK）か`release`（未署名リリースAPK）を選べます。
+
+GitHubホストのデバッグ鍵は実行ごとに変わり得ます。インストール済みAPKを上書きする場合は、そのAPKと同じ鍵で署名したものを使ってください。
 
 ## モデル仕様
 

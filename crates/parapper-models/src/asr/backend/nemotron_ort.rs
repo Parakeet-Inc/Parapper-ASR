@@ -4,45 +4,33 @@
 use std::{collections::HashMap, fs, path::Path};
 
 use anyhow::{Context, Result, anyhow, bail};
-use onnx_protobuf::{Message, ModelProto, TensorProto};
-use ort::{session::Session, value::Tensor};
+use ort::{
+    session::Session,
+    value::{Tensor, TensorElementType, TensorRef, ValueType},
+};
+use protobuf::Message;
+
+use super::onnx_proto::onnx::{GraphProto, ModelProto, TensorProto};
 
 use crate::{
-    AsrEngine, AsrLanguage, AsrModel, AsrPrecision, AsrStreamConfig, AsrTranscript,
+    AsrEngine, AsrLanguage, AsrModelConfig, AsrPrecision, AsrStreamConfig, AsrTranscript,
     StreamingSessionId,
-    decoder::rnnt::{RnntHypothesis, RnntNetwork, greedy_rnnt},
+    asr::contracts::{
+        JAPANESE_NEMOTRON_LATENCIES_METADATA_KEY, JAPANESE_NEMOTRON_WINDOW_DIMENSION, NEMOTRON,
+        NEMOTRON_ENCODER_SUBSAMPLING, NemotronContract, NemotronExport, NemotronPromptInput,
+        OFFICIAL_NEMOTRON_BASE_LATENCY_MS, RNNT_BLANK_TOKEN,
+    },
+    decoder::{
+        nemotron,
+        rnnt::{RnntHypothesis, RnntNetwork, greedy_rnnt},
+    },
     frontend::{NemoStreamingAdapter, NemoStreamingWindow},
     init_onnx_runtime,
 };
 
-const ENCODER_FILE: &str = "encoder.int8.onnx";
-const DECODER_FILE: &str = "decoder.int8.onnx";
-const JOINER_FILE: &str = "joiner.int8.onnx";
-const TOKEN_FILE: &str = "tokens.txt";
-const ENCODER_DIM: usize = 1_024;
-const CACHE_LAYERS: usize = 24;
-const ENGLISH_CACHE_CHANNEL_FRAMES: usize = 70;
-const MULTILINGUAL_CACHE_CHANNEL_FRAMES: usize = 56;
-const CACHE_TIME_FRAMES: usize = 8;
-const PREDICTOR_DIM: usize = 640;
-const PREDICTOR_STATE_ELEMENTS: usize = 2 * PREDICTOR_DIM;
-const CACHE_TIME_ELEMENTS: usize = CACHE_LAYERS * ENCODER_DIM * CACHE_TIME_FRAMES;
-const MAX_SYMBOLS_PER_FRAME: usize = 10;
-const FRAME_SECONDS: f32 = 0.08;
-// The legacy host adapter used this 160ms grid and 80ms fade for all pinned
-// Nemotron variants. Keep the established contract here, where model-native
-// buffering belongs, instead of teaching SourceRuntime its native shape.
-const STREAM_BOOTSTRAP_CHUNK_SAMPLES: usize = 2_560;
-const STREAM_BOOTSTRAP_FADE_SAMPLES: usize = 1_280;
-
-#[derive(Debug, Clone, Copy)]
-struct NemotronContract {
-    window_frames: usize,
-    shift_frames: usize,
-    blank_id: usize,
-    cache_channel_frames: usize,
-    prompt_ids: Option<NemotronPromptIds>,
-}
+const PREDICTOR_STATE_ELEMENTS: usize = NEMOTRON.predictor_layers * NEMOTRON.predictor_width;
+const CACHE_TIME_ELEMENTS: usize =
+    NEMOTRON.cache_layers * NEMOTRON.encoder_width * NEMOTRON.cache_time_frames;
 
 #[derive(Debug, Clone, Copy)]
 struct NemotronPromptIds {
@@ -50,55 +38,12 @@ struct NemotronPromptIds {
     japanese: i64,
 }
 
-impl NemotronContract {
-    fn for_model(model: AsrModel) -> Result<Self> {
-        let (window_frames, shift_frames) = match model {
-            AsrModel::NemotronSpeechStreamingEn0_6B80MsInt8
-            | AsrModel::Nemotron3_5AsrStreaming0_6B80MsInt8 => (17, 8),
-            AsrModel::NemotronSpeechStreamingEn0_6B160MsInt8
-            | AsrModel::Nemotron3_5AsrStreaming0_6B160MsInt8 => (25, 16),
-            // NeMo accepts the English [70, 3] attention context at runtime even
-            // though NVIDIA's exported English candidate list omits 320 ms. Its
-            // mask builder uses integer division, so the 70-frame cache retains
-            // 70 / 4 = 17 chunks, matching the Python implementation.
-            AsrModel::NemotronSpeechStreamingEn0_6B320MsInt8
-            | AsrModel::Nemotron3_5AsrStreaming0_6B320MsInt8 => (41, 32),
-            AsrModel::NemotronSpeechStreamingEn0_6B560MsInt8
-            | AsrModel::Nemotron3_5AsrStreaming0_6B560MsInt8 => (65, 56),
-            AsrModel::NemotronSpeechStreamingEn0_6B1120MsInt8
-            | AsrModel::Nemotron3_5AsrStreaming0_6B1120MsInt8 => (121, 112),
-            _ => bail!("direct Nemotron backend does not support {model:?}"),
-        };
-        let has_prompt = matches!(
-            model,
-            AsrModel::Nemotron3_5AsrStreaming0_6B80MsInt8
-                | AsrModel::Nemotron3_5AsrStreaming0_6B160MsInt8
-                | AsrModel::Nemotron3_5AsrStreaming0_6B320MsInt8
-                | AsrModel::Nemotron3_5AsrStreaming0_6B560MsInt8
-                | AsrModel::Nemotron3_5AsrStreaming0_6B1120MsInt8
-        );
-        Ok(Self {
-            window_frames,
-            shift_frames,
-            blank_id: if has_prompt { 13_087 } else { 1_024 },
-            cache_channel_frames: if has_prompt {
-                MULTILINGUAL_CACHE_CHANNEL_FRAMES
-            } else {
-                ENGLISH_CACHE_CHANNEL_FRAMES
-            },
-            prompt_ids: None,
-        })
-    }
-
-    fn cache_channel_elements(self) -> usize {
-        CACHE_LAYERS * self.cache_channel_frames * ENCODER_DIM
-    }
-
-    fn prompt_id(self, language_hint: Option<AsrLanguage>) -> Option<i64> {
-        self.prompt_ids.map(|ids| match language_hint {
-            Some(AsrLanguage::Japanese) => ids.japanese,
-            _ => ids.auto,
-        })
+impl NemotronPromptIds {
+    fn for_language(self, language_hint: Option<AsrLanguage>) -> i64 {
+        match language_hint {
+            Some(AsrLanguage::Japanese) => self.japanese,
+            _ => self.auto,
+        }
     }
 }
 
@@ -107,6 +52,7 @@ pub struct NemotronOrtAsrEngine {
     decoder: Session,
     joiner: Session,
     contract: NemotronContract,
+    prompt_ids: Option<NemotronPromptIds>,
     tokens: Vec<String>,
     streams: HashMap<StreamingSessionId, StreamState>,
 }
@@ -121,20 +67,19 @@ struct StreamState {
 }
 
 impl StreamState {
-    fn new(contract: NemotronContract, config: AsrStreamConfig) -> Self {
-        let mut adapter = NemoStreamingAdapter::new(
-            contract.window_frames,
-            contract.shift_frames,
-            STREAM_BOOTSTRAP_CHUNK_SAMPLES,
-            STREAM_BOOTSTRAP_FADE_SAMPLES,
-        );
+    fn new(
+        contract: NemotronContract,
+        prompt_ids: Option<NemotronPromptIds>,
+        config: AsrStreamConfig,
+    ) -> Self {
+        let mut adapter = NemoStreamingAdapter::for_nemotron(contract.latency);
         adapter.start(config);
         Self {
             adapter,
-            cache_channel: vec![0.0; contract.cache_channel_elements()],
+            cache_channel: vec![0.0; contract.cache_channel_shape().into_iter().product()],
             cache_time: vec![0.0; CACHE_TIME_ELEMENTS],
             cache_channel_len: 0,
-            prompt_id: contract.prompt_id(config.language_hint),
+            prompt_id: prompt_ids.map(|ids| ids.for_language(config.language_hint)),
             hypothesis: None,
         }
     }
@@ -155,11 +100,12 @@ impl NemotronOrtAsrEngine {
     /// artifacts, or an ONNX Runtime session initialization failure.
     pub fn new(
         model_dir: &Path,
-        model: AsrModel,
+        model_config: AsrModelConfig,
         precision: AsrPrecision,
         num_threads: i32,
     ) -> Result<Self> {
-        let contract = NemotronContract::for_model(model)?;
+        let contract = NemotronContract::for_model_config(model_config)
+            .ok_or_else(|| anyhow!("direct Nemotron backend does not support {model_config:?}"))?;
         if precision != AsrPrecision::Int8 {
             bail!("direct Nemotron backend only supports int8 exports");
         }
@@ -167,22 +113,28 @@ impl NemotronOrtAsrEngine {
             .ok()
             .filter(|&value| value > 0)
             .ok_or_else(|| anyhow!("ASR thread count must be greater than zero"))?;
-        let tokens = load_tokens(&model_dir.join(TOKEN_FILE), contract.blank_id)?;
+        let spec = contract.export.spec();
+        let tokens = load_tokens(
+            &model_dir.join(spec.files.tokens),
+            spec.blank_id,
+            spec.vocabulary_size,
+        )?;
         init_onnx_runtime();
         let encoder = load_encoder_session(
-            &model_dir.join(ENCODER_FILE),
+            &model_dir.join(spec.files.encoder),
             threads,
             "Nemotron encoder",
             contract,
         )?;
-        let decoder = load_session(&model_dir.join(DECODER_FILE), 1, "Nemotron predictor")?;
-        let joiner = load_session(&model_dir.join(JOINER_FILE), 1, "Nemotron joiner")?;
-        let contract = validate_contract(&encoder, &decoder, &joiner, contract)?;
+        let decoder = load_session(&model_dir.join(spec.files.decoder), 1, "Nemotron predictor")?;
+        let joiner = load_session(&model_dir.join(spec.files.joiner), 1, "Nemotron joiner")?;
+        let prompt_ids = validate_contract(&encoder, &decoder, &joiner, contract, tokens.len())?;
         Ok(Self {
             encoder,
             decoder,
             joiner,
             contract,
+            prompt_ids,
             tokens,
             streams: HashMap::new(),
         })
@@ -194,56 +146,53 @@ impl NemotronOrtAsrEngine {
         windows: Vec<NemoStreamingWindow>,
     ) -> Result<()> {
         for window in windows {
-            let signal =
-                Tensor::from_array((vec![1_i64, 128, window.frames as i64], window.values))?;
-            let length = Tensor::from_array((vec![1_i64], vec![window.frames as i64]))?;
-            let channel = Tensor::from_array((
-                vec![
-                    1_i64,
-                    CACHE_LAYERS as i64,
-                    self.contract.cache_channel_frames as i64,
-                    ENCODER_DIM as i64,
-                ],
-                state.cache_channel.clone(),
+            let signal = Tensor::from_array((
+                vec![1_i64, NEMOTRON.feature_bins as i64, window.frames as i64],
+                window.values,
             ))?;
-            let time = Tensor::from_array((
-                vec![
-                    1_i64,
-                    CACHE_LAYERS as i64,
-                    ENCODER_DIM as i64,
-                    CACHE_TIME_FRAMES as i64,
+            let length = Tensor::from_array((vec![1_i64], vec![window.frames as i64]))?;
+            let channel = TensorRef::from_array_view((
+                self.contract.cache_channel_shape(),
+                state.cache_channel.as_slice(),
+            ))?;
+            let time = TensorRef::from_array_view((
+                [
+                    1_usize,
+                    NEMOTRON.cache_layers,
+                    NEMOTRON.encoder_width,
+                    NEMOTRON.cache_time_frames,
                 ],
-                state.cache_time.clone(),
+                state.cache_time.as_slice(),
             ))?;
             let channel_len = Tensor::from_array((vec![1_i64], vec![state.cache_channel_len]))?;
             let outputs = if let Some(prompt_id) = state.prompt_id {
                 let prompt = Tensor::from_array((vec![1_i64], vec![prompt_id]))?;
                 self.encoder.run(ort::inputs![
-                    "audio_signal" => signal,
-                    "length" => length,
-                    "cache_last_channel" => channel,
-                    "cache_last_time" => time,
-                    "cache_last_channel_len" => channel_len,
-                    "prompt_index" => prompt,
+                    NEMOTRON.encoder.features => signal,
+                    NEMOTRON.encoder.length => length,
+                    NEMOTRON.encoder.channel_cache => channel,
+                    NEMOTRON.encoder.time_cache => time,
+                    NEMOTRON.encoder.channel_cache_length => channel_len,
+                    NEMOTRON.encoder.prompt => prompt,
                 ])?
             } else {
                 self.encoder.run(ort::inputs![
-                    "audio_signal" => signal,
-                    "length" => length,
-                    "cache_last_channel" => channel,
-                    "cache_last_time" => time,
-                    "cache_last_channel_len" => channel_len,
+                    NEMOTRON.encoder.features => signal,
+                    NEMOTRON.encoder.length => length,
+                    NEMOTRON.encoder.channel_cache => channel,
+                    NEMOTRON.encoder.time_cache => time,
+                    NEMOTRON.encoder.channel_cache_length => channel_len,
                 ])?
             };
             let (shape, encoded) = outputs
-                .get("outputs")
+                .get(NEMOTRON.encoder.encoded)
                 .ok_or_else(|| anyhow!("Nemotron encoder did not return outputs"))?
                 .try_extract_tensor::<f32>()?;
-            if shape.len() != 3 || shape[0] != 1 || shape[1] != ENCODER_DIM as i64 {
+            if shape.len() != 3 || shape[0] != 1 || shape[1] != NEMOTRON.encoder_width as i64 {
                 bail!("unexpected Nemotron encoder output shape: {shape:?}");
             }
             let all_frames = usize::try_from(shape[2]).context("invalid Nemotron output frames")?;
-            let frames = extract_i64(&outputs, "encoded_lengths")?
+            let frames = extract_i64(&outputs, NEMOTRON.encoder.encoded_length)?
                 .first()
                 .copied()
                 .and_then(|value| usize::try_from(value).ok())
@@ -251,21 +200,26 @@ impl NemotronOrtAsrEngine {
             if frames == 0 || frames > all_frames {
                 bail!("Nemotron encoded length {frames} exceeds {all_frames}");
             }
-            let mut trimmed = vec![0.0; ENCODER_DIM * frames];
-            for feature in 0..ENCODER_DIM {
+            let mut trimmed = vec![0.0; NEMOTRON.encoder_width * frames];
+            for feature in 0..NEMOTRON.encoder_width {
                 trimmed[feature * frames..(feature + 1) * frames]
                     .copy_from_slice(&encoded[feature * all_frames..feature * all_frames + frames]);
             }
             let next_channel = extract_f32(
                 &outputs,
-                "cache_last_channel_next",
-                self.contract.cache_channel_elements(),
+                NEMOTRON.encoder.next_channel_cache,
+                self.contract.cache_channel_shape().into_iter().product(),
             )?;
-            let next_time = extract_f32(&outputs, "cache_last_time_next", CACHE_TIME_ELEMENTS)?;
-            let next_channel_len = extract_i64(&outputs, "cache_last_channel_next_len")?
-                .first()
-                .copied()
-                .ok_or_else(|| anyhow!("empty Nemotron cache length"))?;
+            let next_time = extract_f32(
+                &outputs,
+                NEMOTRON.encoder.next_time_cache,
+                CACHE_TIME_ELEMENTS,
+            )?;
+            let next_channel_len =
+                extract_i64(&outputs, NEMOTRON.encoder.next_channel_cache_length)?
+                    .first()
+                    .copied()
+                    .ok_or_else(|| anyhow!("empty Nemotron cache length"))?;
             drop(outputs);
             state.cache_channel = next_channel;
             state.cache_time = next_time;
@@ -274,15 +228,15 @@ impl NemotronOrtAsrEngine {
             let mut network = OrtRnntNetwork {
                 decoder: &mut self.decoder,
                 joiner: &mut self.joiner,
-                blank_id: self.contract.blank_id,
+                vocabulary_size: self.tokens.len(),
             };
             state.hypothesis = Some(greedy_rnnt(
                 &mut network,
                 &trimmed,
                 frames,
-                ENCODER_DIM,
-                self.contract.blank_id,
-                MAX_SYMBOLS_PER_FRAME,
+                NEMOTRON.encoder_width,
+                self.contract.export.spec().blank_id,
+                NEMOTRON.max_symbols_per_frame,
                 state.hypothesis.take(),
             )?);
         }
@@ -293,39 +247,25 @@ impl NemotronOrtAsrEngine {
         let Some(hypothesis) = &state.hypothesis else {
             return Ok(AsrTranscript::from_text(""));
         };
-        let mut token_texts = Vec::new();
-        let mut timestamps = Vec::new();
-        for (&id, &frame) in hypothesis.token_ids.iter().zip(&hypothesis.timestamps) {
-            let token = self
-                .tokens
-                .get(id)
-                .ok_or_else(|| anyhow!("Nemotron emitted unknown token id {id}"))?;
-            if token.starts_with('<') && token.ends_with('>') {
-                continue;
-            }
-            token_texts.push(token.replace('▁', " "));
-            timestamps.push(frame as f32 * FRAME_SECONDS);
-        }
+        let mut transcript = nemotron::transcript(&self.tokens, hypothesis)?;
         // Preserve the host's historical guard: some model exports already
         // report source-relative timestamps, so only compensate a transcript
         // whose first token is plausibly still on the synthetic prefix.
         let leading_padding_sec = state.adapter.leading_padding_samples() as f32 / 16_000.0;
         if leading_padding_sec > 0.0
-            && timestamps
+            && transcript
+                .tokens
                 .first()
-                .is_some_and(|first| *first >= leading_padding_sec * 0.8)
+                .and_then(|token| token.start_sec)
+                .is_some_and(|first| first >= leading_padding_sec * 0.8)
         {
-            for timestamp in &mut timestamps {
-                *timestamp = (*timestamp - leading_padding_sec).max(0.0);
+            for token in &mut transcript.tokens {
+                if let Some(timestamp) = &mut token.start_sec {
+                    *timestamp = (*timestamp - leading_padding_sec).max(0.0);
+                }
             }
         }
-        let (text, token_texts) = detokenize_cjk_tokens(&token_texts);
-        Ok(AsrTranscript::from_parts(
-            text,
-            token_texts,
-            Some(&timestamps),
-            None,
-        ))
+        Ok(transcript)
     }
 }
 
@@ -345,8 +285,10 @@ impl AsrEngine for NemotronOrtAsrEngine {
         if self.streams.contains_key(&session) {
             bail!("Nemotron stream {session:?} is already started");
         }
-        self.streams
-            .insert(session, StreamState::new(self.contract, config));
+        self.streams.insert(
+            session,
+            StreamState::new(self.contract, self.prompt_ids, config),
+        );
         Ok(())
     }
 
@@ -391,11 +333,15 @@ impl AsrEngine for NemotronOrtAsrEngine {
 struct OrtRnntNetwork<'a> {
     decoder: &'a mut Session,
     joiner: &'a mut Session,
-    blank_id: usize,
+    vocabulary_size: usize,
 }
 
 impl RnntNetwork for OrtRnntNetwork<'_> {
     type State = PredictorState;
+
+    fn vocabulary_size(&self) -> usize {
+        self.vocabulary_size
+    }
 
     fn initial_state(&self) -> Self::State {
         PredictorState {
@@ -410,31 +356,63 @@ impl RnntNetwork for OrtRnntNetwork<'_> {
             vec![i32::try_from(token).context("Nemotron token exceeds i32")?],
         ))?;
         let target_length = Tensor::from_array((vec![1_i64], vec![1_i32]))?;
-        let hidden = Tensor::from_array((vec![2_i64, 1, 640], state.hidden.clone()))?;
-        let cell = Tensor::from_array((vec![2_i64, 1, 640], state.cell.clone()))?;
+        let hidden = Tensor::from_array((
+            vec![
+                NEMOTRON.predictor_layers as i64,
+                1,
+                NEMOTRON.predictor_width as i64,
+            ],
+            state.hidden.clone(),
+        ))?;
+        let cell = Tensor::from_array((
+            vec![
+                NEMOTRON.predictor_layers as i64,
+                1,
+                NEMOTRON.predictor_width as i64,
+            ],
+            state.cell.clone(),
+        ))?;
         let outputs = self.decoder.run(ort::inputs![
-            "targets" => targets,
-            "target_length" => target_length,
-            "states.1" => hidden,
-            "onnx::Slice_3" => cell,
+            NEMOTRON.predictor.token => targets,
+            NEMOTRON.predictor.length => target_length,
+            NEMOTRON.predictor.hidden => hidden,
+            NEMOTRON.predictor.cell => cell,
         ])?;
         Ok((
-            extract_f32(&outputs, "outputs", PREDICTOR_DIM)?,
+            extract_f32(
+                &outputs,
+                NEMOTRON.predictor.prediction,
+                NEMOTRON.predictor_width,
+            )?,
             PredictorState {
-                hidden: extract_f32(&outputs, "states", PREDICTOR_STATE_ELEMENTS)?,
-                cell: extract_f32(&outputs, "162", PREDICTOR_STATE_ELEMENTS)?,
+                hidden: extract_f32(
+                    &outputs,
+                    NEMOTRON.predictor.next_hidden,
+                    PREDICTOR_STATE_ELEMENTS,
+                )?,
+                cell: extract_f32(
+                    &outputs,
+                    NEMOTRON.predictor.next_cell,
+                    PREDICTOR_STATE_ELEMENTS,
+                )?,
             },
         ))
     }
 
     fn joiner(&mut self, encoder_frame: &[f32], predictor: &[f32]) -> Result<Vec<f32>> {
-        let encoder = Tensor::from_array((vec![1_i64, 1_024, 1], encoder_frame.to_vec()))?;
-        let decoder = Tensor::from_array((vec![1_i64, 640, 1], predictor.to_vec()))?;
+        let encoder = Tensor::from_array((
+            vec![1_i64, NEMOTRON.encoder_width as i64, 1],
+            encoder_frame.to_vec(),
+        ))?;
+        let decoder = Tensor::from_array((
+            vec![1_i64, NEMOTRON.predictor_width as i64, 1],
+            predictor.to_vec(),
+        ))?;
         let outputs = self.joiner.run(ort::inputs![
-            "encoder_outputs" => encoder,
-            "decoder_outputs" => decoder,
+            NEMOTRON.joiner.encoded => encoder,
+            NEMOTRON.joiner.prediction => decoder,
         ])?;
-        extract_f32(&outputs, "outputs", self.blank_id + 1)
+        extract_f32(&outputs, NEMOTRON.joiner.logits, self.vocabulary_size)
     }
 }
 
@@ -494,7 +472,19 @@ fn load_encoder_session(
         .map_err(|error| anyhow!("failed to configure {label} threads: {error}"))?
         .with_inter_threads(1)
         .map_err(|error| anyhow!("failed to configure {label} inter-op threads: {error}"))?;
-    if contract.shift_frames == 56 {
+    if contract.export == NemotronExport::JapaneseFineTuned {
+        // Specialize the graph before ORT optimizes it. Every encoder window in
+        // this session uses the width selected by the ASR configuration.
+        builder = builder
+            .with_dimension_override(
+                JAPANESE_NEMOTRON_WINDOW_DIMENSION,
+                i64::try_from(contract.latency.window_frames)?,
+            )
+            .map_err(|error| anyhow!("failed to specialize {label} input width: {error}"))?;
+    }
+    if contract.export == NemotronExport::JapaneseFineTuned
+        || contract.latency.milliseconds == OFFICIAL_NEMOTRON_BASE_LATENCY_MS
+    {
         return builder
             .commit_from_file(path)
             .map_err(|error| anyhow!("failed to load {label} {}: {error}", path.display()));
@@ -524,8 +514,8 @@ fn load_encoder_session(
 }
 
 fn patch_encoder_latency(model: &mut ModelProto, contract: NemotronContract) -> Result<()> {
-    let chunk_frames = contract.shift_frames / 8;
-    let left_chunks = contract.cache_channel_frames / chunk_frames;
+    let chunk_frames = contract.latency.shift_frames / NEMOTRON_ENCODER_SUBSAMPLING;
+    let left_chunks = contract.export.spec().cache_channel_frames / chunk_frames;
     let graph = model
         .graph
         .as_mut()
@@ -537,9 +527,9 @@ fn patch_encoder_latency(model: &mut ModelProto, contract: NemotronContract) -> 
     set_constant_input_i64(graph, "/Slice_6", 2, i64::try_from(chunk_frames)?)?;
 
     for (key, value) in [
-        ("window_size", contract.window_frames.to_string()),
-        ("chunk_size_ms", (contract.shift_frames * 10).to_string()),
-        ("chunk_shift", contract.shift_frames.to_string()),
+        ("window_size", contract.latency.window_frames.to_string()),
+        ("chunk_size_ms", contract.latency.milliseconds.to_string()),
+        ("chunk_shift", contract.latency.shift_frames.to_string()),
     ] {
         let property = model
             .metadata_props
@@ -552,7 +542,7 @@ fn patch_encoder_latency(model: &mut ModelProto, contract: NemotronContract) -> 
 }
 
 fn set_constant_input_i32(
-    graph: &mut onnx_protobuf::GraphProto,
+    graph: &mut GraphProto,
     consumer_name: &str,
     input_index: usize,
     value: i32,
@@ -567,7 +557,7 @@ fn set_constant_input_i32(
 }
 
 fn set_constant_input_i64(
-    graph: &mut onnx_protobuf::GraphProto,
+    graph: &mut GraphProto,
     consumer_name: &str,
     input_index: usize,
     value: i64,
@@ -582,7 +572,7 @@ fn set_constant_input_i64(
 }
 
 fn constant_input_tensor<'a>(
-    graph: &'a mut onnx_protobuf::GraphProto,
+    graph: &'a mut GraphProto,
     consumer_name: &str,
     input_index: usize,
 ) -> Result<&'a mut TensorProto> {
@@ -611,10 +601,14 @@ fn constant_input_tensor<'a>(
         .with_context(|| format!("Nemotron constant tensor for {consumer_name} is missing"))
 }
 
-fn load_tokens(path: &Path, blank_id: usize) -> Result<Vec<String>> {
+fn load_tokens(
+    path: &Path,
+    blank_id: usize,
+    vocabulary_size: Option<usize>,
+) -> Result<Vec<String>> {
     let contents = fs::read_to_string(path)
         .with_context(|| format!("failed to read Nemotron tokens: {}", path.display()))?;
-    let mut tokens = vec![None; blank_id + 1];
+    let mut tokens = vec![None; vocabulary_size.unwrap_or_else(|| contents.lines().count())];
     for line in contents.lines() {
         let (token, raw_id) = line
             .rsplit_once(' ')
@@ -631,7 +625,7 @@ fn load_tokens(path: &Path, blank_id: usize) -> Result<Vec<String>> {
         bail!("Nemotron token table is not contiguous");
     }
     let tokens = tokens.into_iter().flatten().collect::<Vec<_>>();
-    if tokens[blank_id] != "<blk>" {
+    if tokens.get(blank_id).map(String::as_str) != Some(RNNT_BLANK_TOKEN) {
         bail!("Nemotron blank token must be <blk> at id {blank_id}");
     }
     Ok(tokens)
@@ -641,35 +635,50 @@ fn validate_contract(
     encoder: &Session,
     decoder: &Session,
     joiner: &Session,
-    mut contract: NemotronContract,
-) -> Result<NemotronContract> {
-    let expects_prompt = contract.cache_channel_frames == MULTILINGUAL_CACHE_CHANNEL_FRAMES;
+    contract: NemotronContract,
+    vocabulary_size: usize,
+) -> Result<Option<NemotronPromptIds>> {
+    let expects_prompt = contract.export.spec().prompt_input == NemotronPromptInput::Required;
     let expected_encoder_inputs = if expects_prompt { 6 } else { 5 };
     if encoder.inputs().len() != expected_encoder_inputs
         || encoder.outputs().len() != 5
         || decoder.inputs().len() != 4
-        || decoder.outputs().len() != 4
+        || decoder.outputs().len()
+            != 3 + usize::from(contract.export.spec().predictor_length_output.is_some())
         || joiner.inputs().len() != 2
         || joiner.outputs().len() != 1
     {
         bail!("Nemotron ONNX I/O contract changed");
     }
     let metadata = encoder.metadata()?;
+    if contract.export == NemotronExport::JapaneseFineTuned {
+        validate_japanese_encoder(encoder, &metadata, contract, vocabulary_size)?;
+        return Ok(None);
+    }
     for (key, expected) in [
-        ("window_size", contract.window_frames.to_string()),
-        ("chunk_shift", contract.shift_frames.to_string()),
-        ("subsampling_factor", "8".to_string()),
-        ("feat_dim", "128".to_string()),
-        ("pred_hidden", "640".to_string()),
-        ("cache_last_channel_dim1", CACHE_LAYERS.to_string()),
+        ("window_size", contract.latency.window_frames.to_string()),
+        ("chunk_shift", contract.latency.shift_frames.to_string()),
+        (
+            "subsampling_factor",
+            NEMOTRON_ENCODER_SUBSAMPLING.to_string(),
+        ),
+        ("feat_dim", NEMOTRON.feature_bins.to_string()),
+        ("pred_hidden", NEMOTRON.predictor_width.to_string()),
+        ("cache_last_channel_dim1", NEMOTRON.cache_layers.to_string()),
         (
             "cache_last_channel_dim2",
-            contract.cache_channel_frames.to_string(),
+            contract.export.spec().cache_channel_frames.to_string(),
         ),
-        ("cache_last_channel_dim3", ENCODER_DIM.to_string()),
-        ("cache_last_time_dim1", CACHE_LAYERS.to_string()),
-        ("cache_last_time_dim2", ENCODER_DIM.to_string()),
-        ("cache_last_time_dim3", CACHE_TIME_FRAMES.to_string()),
+        (
+            "cache_last_channel_dim3",
+            NEMOTRON.encoder_width.to_string(),
+        ),
+        ("cache_last_time_dim1", NEMOTRON.cache_layers.to_string()),
+        ("cache_last_time_dim2", NEMOTRON.encoder_width.to_string()),
+        (
+            "cache_last_time_dim3",
+            NEMOTRON.cache_time_frames.to_string(),
+        ),
     ] {
         let actual = metadata.custom(key);
         if actual.as_deref() != Some(expected.as_str()) {
@@ -698,83 +707,173 @@ fn validate_contract(
             .into_iter()
             .find_map(|key| prompt_dictionary.get(key).copied())
             .context("Nemotron prompt dictionary has no Japanese entry")?;
-        contract.prompt_ids = Some(NemotronPromptIds { auto, japanese });
+        return Ok(Some(NemotronPromptIds { auto, japanese }));
     }
-    Ok(contract)
+    Ok(None)
 }
 
-fn detokenize_cjk_tokens(token_texts: &[String]) -> (String, Vec<String>) {
-    let chars = token_texts
-        .iter()
-        .enumerate()
-        .flat_map(|(token_index, text)| text.chars().map(move |character| (token_index, character)))
-        .collect::<Vec<_>>();
-    let mut normalized = vec![String::new(); token_texts.len()];
-    for (index, &(token_index, character)) in chars.iter().enumerate() {
-        let remove = character == ' '
-            && index > 0
-            && index + 1 < chars.len()
-            && is_cjk(chars[index - 1].1)
-            && is_cjk(chars[index + 1].1);
-        if !remove {
-            normalized[token_index].push(character);
+fn validate_japanese_encoder(
+    encoder: &Session,
+    metadata: &ort::session::ModelMetadata<'_>,
+    contract: NemotronContract,
+    vocabulary_size: usize,
+) -> Result<()> {
+    if let Some(supported) = metadata
+        .custom(JAPANESE_NEMOTRON_LATENCIES_METADATA_KEY)
+        .filter(|value| !value.is_empty())
+    {
+        let milliseconds = contract.latency.milliseconds;
+        if !supported
+            .split(',')
+            .any(|value| value.parse::<u32>() == Ok(milliseconds))
+        {
+            bail!("Japanese Nemotron encoder does not support {milliseconds} ms");
+        }
+    } else {
+        // Older Japanese exports are valid at the latency baked into the model.
+        for (key, expected) in [
+            ("chunk_size_ms", contract.latency.milliseconds.to_string()),
+            ("window_size", contract.latency.window_frames.to_string()),
+            ("chunk_shift", contract.latency.shift_frames.to_string()),
+        ] {
+            let actual = metadata.custom(key);
+            if actual.as_deref() != Some(expected.as_str()) {
+                bail!(
+                    "Japanese Nemotron metadata {key} changed: expected {expected}, got {actual:?}"
+                );
+            }
         }
     }
-    (normalized.concat(), normalized)
-}
-
-fn is_cjk(character: char) -> bool {
-    matches!(character as u32, 0x3040..=0x30ff | 0x3400..=0x9fff | 0xac00..=0xd7af)
+    for (key, expected) in [
+        ("blank_id", contract.export.spec().blank_id.to_string()),
+        ("vocab_size", vocabulary_size.to_string()),
+        ("prompt", "ja-JP".to_owned()),
+    ] {
+        let actual = metadata.custom(key);
+        if actual.as_deref() != Some(expected.as_str()) {
+            bail!("Japanese Nemotron metadata {key} changed: expected {expected}, got {actual:?}");
+        }
+    }
+    for (name, expected) in [
+        (
+            NEMOTRON.encoder.features,
+            vec![
+                1,
+                NEMOTRON.feature_bins as i64,
+                contract.latency.window_frames as i64,
+            ],
+        ),
+        (
+            NEMOTRON.encoder.channel_cache,
+            contract
+                .cache_channel_shape()
+                .map(|dimension| dimension as i64)
+                .to_vec(),
+        ),
+        (
+            NEMOTRON.encoder.time_cache,
+            vec![
+                1,
+                NEMOTRON.cache_layers as i64,
+                NEMOTRON.encoder_width as i64,
+                NEMOTRON.cache_time_frames as i64,
+            ],
+        ),
+    ] {
+        let input = encoder
+            .inputs()
+            .iter()
+            .find(|input| input.name() == name)
+            .with_context(|| format!("Japanese Nemotron tensor {name} is missing"))?;
+        if !matches!(
+            input.dtype(),
+            ValueType::Tensor { ty: TensorElementType::Float32, shape, .. }
+                if shape.as_ref() == expected.as_slice()
+        ) {
+            bail!("Japanese Nemotron tensor {name} must be float32 with shape {expected:?}");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::{AsrLanguage, AsrModel, AsrTranscript};
+    use crate::{AsrLanguage, AsrModel, AsrModelConfig};
 
-    use super::{
-        ENGLISH_CACHE_CHANNEL_FRAMES, MULTILINGUAL_CACHE_CHANNEL_FRAMES, NemotronContract,
-        NemotronPromptIds, detokenize_cjk_tokens,
-    };
+    use super::{NemotronContract, NemotronPromptIds};
+
+    #[test]
+    fn local_japanese_nemotron_accepts_the_trained_vocabulary_with_blank_at_zero() {
+        let tokens = std::env::temp_dir().join(format!(
+            "parapper-nemotron-ja-tokens-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&tokens, "東京 2\n<blk> 0\nこんにちは 1\n").unwrap();
+        let parsed = super::load_tokens(&tokens, 0, None);
+        std::fs::remove_file(&tokens).unwrap();
+        assert_eq!(parsed.unwrap(), ["<blk>", "こんにちは", "東京"]);
+    }
 
     #[test]
     fn every_nemotron_family_supports_the_full_80_to_1120ms_latency_grid() {
         let cases = [
             (
-                AsrModel::NemotronSpeechStreamingEn0_6B80MsInt8,
+                AsrModelConfig::nemotron(AsrModel::NemotronSpeechStreamingEn0_6BInt8, 80).unwrap(),
                 17,
                 8,
                 false,
             ),
             (
-                AsrModel::NemotronSpeechStreamingEn0_6B160MsInt8,
+                AsrModelConfig::nemotron(AsrModel::NemotronSpeechStreamingEn0_6BInt8, 160).unwrap(),
                 25,
                 16,
                 false,
             ),
             (
-                AsrModel::NemotronSpeechStreamingEn0_6B320MsInt8,
+                AsrModelConfig::nemotron(AsrModel::NemotronSpeechStreamingEn0_6BInt8, 320).unwrap(),
                 41,
                 32,
                 false,
             ),
             (
-                AsrModel::NemotronSpeechStreamingEn0_6B560MsInt8,
+                AsrModelConfig::nemotron(AsrModel::NemotronSpeechStreamingEn0_6BInt8, 560).unwrap(),
                 65,
                 56,
                 false,
             ),
             (
-                AsrModel::NemotronSpeechStreamingEn0_6B1120MsInt8,
+                AsrModelConfig::nemotron(AsrModel::NemotronSpeechStreamingEn0_6BInt8, 1120)
+                    .unwrap(),
                 121,
                 112,
                 false,
             ),
-            (AsrModel::Nemotron3_5AsrStreaming0_6B80MsInt8, 17, 8, true),
-            (AsrModel::Nemotron3_5AsrStreaming0_6B160MsInt8, 25, 16, true),
-            (AsrModel::Nemotron3_5AsrStreaming0_6B320MsInt8, 41, 32, true),
-            (AsrModel::Nemotron3_5AsrStreaming0_6B560MsInt8, 65, 56, true),
             (
-                AsrModel::Nemotron3_5AsrStreaming0_6B1120MsInt8,
+                AsrModelConfig::nemotron(AsrModel::Nemotron3_5AsrStreaming0_6BInt8, 80).unwrap(),
+                17,
+                8,
+                true,
+            ),
+            (
+                AsrModelConfig::nemotron(AsrModel::Nemotron3_5AsrStreaming0_6BInt8, 160).unwrap(),
+                25,
+                16,
+                true,
+            ),
+            (
+                AsrModelConfig::nemotron(AsrModel::Nemotron3_5AsrStreaming0_6BInt8, 320).unwrap(),
+                41,
+                32,
+                true,
+            ),
+            (
+                AsrModelConfig::nemotron(AsrModel::Nemotron3_5AsrStreaming0_6BInt8, 560).unwrap(),
+                65,
+                56,
+                true,
+            ),
+            (
+                AsrModelConfig::nemotron(AsrModel::Nemotron3_5AsrStreaming0_6BInt8, 1120).unwrap(),
                 121,
                 112,
                 true,
@@ -782,55 +881,29 @@ mod tests {
         ];
 
         for (model, window_frames, shift_frames, multilingual) in cases {
-            let contract = NemotronContract::for_model(model).unwrap();
+            let contract = NemotronContract::for_model_config(model).unwrap();
             assert_eq!(
-                (contract.window_frames, contract.shift_frames),
+                (
+                    contract.latency.window_frames,
+                    contract.latency.shift_frames
+                ),
                 (window_frames, shift_frames)
             );
             assert_eq!(
-                contract.cache_channel_frames,
-                if multilingual {
-                    MULTILINGUAL_CACHE_CHANNEL_FRAMES
-                } else {
-                    ENGLISH_CACHE_CHANNEL_FRAMES
-                }
+                contract.export.spec().cache_channel_frames,
+                if multilingual { 56 } else { 70 }
             );
         }
     }
 
     #[test]
     fn multilingual_prompt_contract_uses_japanese_hint_and_defaults_to_auto() {
-        let mut contract =
-            NemotronContract::for_model(AsrModel::Nemotron3_5AsrStreaming0_6B160MsInt8).unwrap();
-        contract.prompt_ids = Some(NemotronPromptIds {
+        let ids = NemotronPromptIds {
             auto: 101,
             japanese: 10,
-        });
-
-        assert_eq!(contract.prompt_id(None), Some(101));
-        assert_eq!(contract.prompt_id(Some(AsrLanguage::Japanese)), Some(10));
-        assert_eq!(
-            contract.prompt_id(Some(AsrLanguage::English)),
-            Some(101),
-            "only an explicitly requested Japanese completion route overrides auto detection"
-        );
-    }
-
-    #[test]
-    fn cjk_detokenization_removes_only_internal_cjk_spaces() {
-        let (text, _) = detokenize_cjk_tokens(&[" う ち no 中 学 ".to_string()]);
-
-        assert_eq!(text, " うち no 中学 ");
-    }
-
-    #[test]
-    fn cjk_detokenization_keeps_token_ranges_inside_the_final_text() {
-        let token_texts = vec![" う".to_string(), " ち".to_string()];
-        let (text, token_texts) = detokenize_cjk_tokens(&token_texts);
-        let transcript = AsrTranscript::from_parts(text, token_texts, None, None);
-
-        assert_eq!(transcript.text, "うち");
-        assert_eq!(transcript.tokens[0].char_range, Some(0..1));
-        assert_eq!(transcript.tokens[1].char_range, Some(1..2));
+        };
+        assert_eq!(ids.for_language(None), 101);
+        assert_eq!(ids.for_language(Some(AsrLanguage::Japanese)), 10);
+        assert_eq!(ids.for_language(Some(AsrLanguage::English)), 101);
     }
 }

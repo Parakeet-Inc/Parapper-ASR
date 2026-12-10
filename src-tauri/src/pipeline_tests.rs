@@ -36,6 +36,7 @@ fn recognized_output(id: &str, text: &str) -> RecognizedTextOutput {
         phrase: Vec::new().into(),
         text: text.to_string(),
         source_asr_model: AsrModel::ReazonSpeechK2V2,
+        source_asr_latency_ms: None,
         source_language: AsrLanguage::Japanese,
         detected_language: Some("ja".to_string()),
         meta: RecognizedTextMeta::replace_turn(id.to_string(), source_meta(), true),
@@ -46,7 +47,7 @@ fn recognized_output(id: &str, text: &str) -> RecognizedTextOutput {
 fn translation_mapping(id: &str, target_lang: &str) -> TranslationMapping {
     TranslationMapping {
         id: id.to_string(),
-        source_asr_model: Some(AsrModel::ReazonSpeechK2V2),
+        input_source: crate::config::MappingInput::All,
         backend: TranslationBackend::Ync,
         local_model: LocalTranslationModel::default(),
         source_lang: TranslationLanguage::Ja,
@@ -58,7 +59,8 @@ fn speech_mapping(id: &str, source_kind: SpeechSourceKind) -> SpeechMapping {
     SpeechMapping {
         id: id.to_string(),
         source_kind,
-        source_asr_model: None,
+        input_source: crate::config::MappingInput::All,
+        source_lang: None,
         target_lang: None,
         backend: SpeechBackend::Ync,
         talker: "ずんだもん/VOICEVOX".to_string(),

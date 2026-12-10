@@ -1,4 +1,4 @@
-use parapper_models::asr::{AsrLanguage, AsrModel};
+use parapper_models::asr::{AsrLanguage, AsrModel, AsrModelConfig};
 
 use crate::{RecognitionConfig, transcription::planner::PlannerConfig, turn::TurnDetector};
 
@@ -18,7 +18,7 @@ pub struct SttEngineConfig {
 pub struct SttAsrConfig {
     pub language: AsrLanguage,
     pub model: AsrModel,
-    pub interim_model: Option<AsrModel>,
+    pub interim_model: Option<AsrModelConfig>,
     pub normalize_input_audio: bool,
     pub multilingual_enabled: bool,
     pub enabled_models: Vec<AsrModel>,
@@ -137,7 +137,7 @@ impl SttEngineConfig {
             && self
                 .asr
                 .interim_model
-                .unwrap_or(self.asr.model)
+                .map_or(self.asr.model, |model_config| model_config.model)
                 .is_nemotron()
     }
 

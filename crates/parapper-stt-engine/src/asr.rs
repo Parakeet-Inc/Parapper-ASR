@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use anyhow::{Result, anyhow};
 use parapper_models::asr::{
-    AsrEngine, AsrLanguage, AsrModel, AsrStreamConfig, AsrStreamLanguage, AsrTranscript,
-    StreamingSessionId,
+    AsrEngine, AsrLanguage, AsrModel, AsrModelConfig, AsrStreamConfig, AsrStreamLanguage,
+    AsrTranscript, StreamingSessionId,
 };
 
 use crate::{
@@ -26,33 +26,42 @@ use crate::{
 /// remain encapsulated inside each [`AsrEngine`].
 #[derive(Default)]
 pub struct AsrModelRegistry {
-    engines: HashMap<AsrModel, Box<dyn AsrEngine>>,
+    engines: HashMap<AsrModelConfig, Box<dyn AsrEngine>>,
 }
 
 impl AsrModelRegistry {
-    /// Registers one preconstructed model.
+    /// Registers one preconstructed engine for the specified model and parameters.
     ///
     /// # Errors
     ///
-    /// Returns an error when the same model was already registered. Silently
+    /// Returns an error when the same model configuration was already registered. Silently
     /// replacing a live model could discard its model-specific stream state.
-    pub fn insert(&mut self, model: AsrModel, engine: Box<dyn AsrEngine>) -> Result<()> {
-        if self.engines.contains_key(&model) {
-            return Err(anyhow!("{model:?} ASR engine was already registered"));
+    pub fn insert(
+        &mut self,
+        model_config: AsrModelConfig,
+        engine: Box<dyn AsrEngine>,
+    ) -> Result<()> {
+        if self.engines.contains_key(&model_config) {
+            return Err(anyhow!(
+                "{model_config:?} ASR engine was already registered"
+            ));
         }
-        self.engines.insert(model, engine);
+        self.engines.insert(model_config, engine);
         Ok(())
     }
 
     #[must_use]
-    pub fn contains(&self, model: AsrModel) -> bool {
-        self.engines.contains_key(&model)
+    pub fn contains(&self, model_config: AsrModelConfig) -> bool {
+        self.engines.contains_key(&model_config)
     }
 
-    pub(crate) fn engine_mut(&mut self, model: AsrModel) -> Result<&mut (dyn AsrEngine + '_)> {
-        match self.engines.get_mut(&model) {
+    pub(crate) fn engine_mut(
+        &mut self,
+        model_config: AsrModelConfig,
+    ) -> Result<&mut (dyn AsrEngine + '_)> {
+        match self.engines.get_mut(&model_config) {
             Some(engine) => Ok(engine.as_mut()),
-            None => Err(anyhow!("{model:?} ASR engine was not preloaded")),
+            None => Err(anyhow!("{model_config:?} ASR engine was not preloaded")),
         }
     }
 }
@@ -144,7 +153,7 @@ impl AsrExecutionRuntime {
             self.execute_streaming(config, request)
         } else {
             self.reset_streaming_sessions_for_source(&request.target.source_session);
-            if request.route.model.is_nemotron() {
+            if request.route.model().is_nemotron() {
                 return Err(anyhow!(
                     "Nemotron streaming models are interim-only and cannot execute completion/offline requests"
                 ));
@@ -173,7 +182,7 @@ impl AsrExecutionRuntime {
     pub fn reset_streaming_sessions(&mut self) {
         self.request_buffers.clear();
         for (key, state) in std::mem::take(&mut self.streams) {
-            if let Ok(engine) = self.models.engine_mut(key.model) {
+            if let Ok(engine) = self.models.engine_mut(key.model_config) {
                 engine.cancel_stream(state.backend_session);
             }
         }
@@ -196,7 +205,7 @@ impl AsrExecutionRuntime {
             let Some(state) = self.streams.remove(&key) else {
                 continue;
             };
-            if let Ok(engine) = self.models.engine_mut(key.model) {
+            if let Ok(engine) = self.models.engine_mut(key.model_config) {
                 engine.cancel_stream(state.backend_session);
             }
         }
@@ -217,7 +226,7 @@ impl AsrExecutionRuntime {
         }
         let backend_session = self.allocate_backend_session(&key);
         self.models
-            .engine_mut(key.model)
+            .engine_mut(key.model_config)
             .map_err(|error| AsrStreamingLifecycleError::Backend {
                 operation: "start",
                 message: error.to_string(),
@@ -248,7 +257,7 @@ impl AsrExecutionRuntime {
             .copied()
             .ok_or_else(|| AsrStreamingLifecycleError::NotStarted(key.clone()))?;
         self.models
-            .engine_mut(key.model)
+            .engine_mut(key.model_config)
             .map_err(|error| AsrStreamingLifecycleError::Backend {
                 operation: "push",
                 message: error.to_string(),
@@ -283,7 +292,7 @@ impl AsrExecutionRuntime {
             .ok_or_else(|| AsrStreamingLifecycleError::NotStarted(key.clone()))?;
         let mut transcript = self
             .models
-            .engine_mut(key.model)
+            .engine_mut(key.model_config)
             .map_err(|error| AsrStreamingLifecycleError::Backend {
                 operation: "finish",
                 message: error.to_string(),
@@ -316,7 +325,7 @@ impl AsrExecutionRuntime {
             return Err(AsrStreamingLifecycleError::NotStarted(key.clone()));
         };
         self.models
-            .engine_mut(key.model)
+            .engine_mut(key.model_config)
             .map_err(|error| AsrStreamingLifecycleError::Backend {
                 operation: "cancel",
                 message: error.to_string(),
@@ -422,7 +431,7 @@ impl AsrExecutionRuntime {
                 key.clone(),
                 AsrStreamConfig {
                     speech_range_samples: None,
-                    language_hint: nemotron_language_hint(config, request.route.model),
+                    language_hint: nemotron_language_hint(config, request.route.model()),
                 },
             )?;
             // Prepare the legacy bootstrap once, then yield between every
@@ -443,7 +452,7 @@ impl AsrExecutionRuntime {
         config: &SttAsrConfig,
         request: &AsrRequest,
     ) -> Result<AsrTranscript> {
-        let prepared = if request.route.model.is_nemotron() {
+        let prepared = if request.route.model().is_nemotron() {
             prepare_nemotron_input_audio(&request.audio, &request.vad_results)
         } else {
             prepare_asr_input_audio(&request.audio, &request.vad_results)
@@ -452,7 +461,7 @@ impl AsrExecutionRuntime {
             normalize_asr_input_audio(config.normalize_input_audio, prepared.audio.as_ref());
         let mut transcript = self
             .models
-            .engine_mut(request.route.model)?
+            .engine_mut(request.route.model_config())?
             .recognize(audio.as_ref())?;
         maybe_shift_transcript_timestamps_for_leading_padding(
             &mut transcript,
@@ -475,8 +484,10 @@ impl Drop for AsrExecutionRuntime {
     }
 }
 
-fn is_nemotron_streaming_interim_request(request: &AsrRequest) -> bool {
-    request.route.model.is_nemotron()
+/// Identifies Nemotron requests that append audio to an open interim stream.
+#[must_use]
+pub fn is_nemotron_streaming_interim_request(request: &AsrRequest) -> bool {
+    request.route.model().is_nemotron()
         && request.kind == AsrTaskKind::InterimDisplay
         && request.close_reason == Some(SegmentCloseReason::InterimChunkReached)
 }

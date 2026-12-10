@@ -159,6 +159,7 @@ pub fn suggest_hotword_readings(surface: &str) -> Result<Vec<String>, String> {
             dictionaries
                 .suggest(surface)
                 .into_iter()
+                .take(MAX_SUGGESTIONS)
                 .map(|reading| katakana_to_hiragana(&reading))
                 .collect()
         })
@@ -506,6 +507,14 @@ mod tests {
         assert_eq!(dictionaries.kanji.get("雪崩").unwrap(), ["ナダレ"]);
         assert!(dictionaries.sudachi.get("github").is_some());
         assert!(dictionaries.cmu.get("cat").is_some());
+    }
+
+    #[test]
+    fn hotword_suggestions_rank_ordinary_readings_ahead_of_reference_only_entries() {
+        assert_eq!(
+            suggest_hotword_readings("上手").unwrap(),
+            ["かみて", "じょうず", "うわて"]
+        );
     }
 
     #[test]

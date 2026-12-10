@@ -18,6 +18,12 @@ Parapperは、音声認識・翻訳・読み上げをCPU上でリアルタイム
 - 3Dモデルは[ミニずんだもん公式VRMアバター](https://tohozunko.booth.pm/items/7304529)を使用しています。
 - [VSeeFace](https://www.vseeface.icu/)で3Dモデルの動きをキャプチャしています。
 
+### ブラウザ版
+
+PC・スマートフォンの対応ブラウザで、アプリをダウンロードせずにマイク音声を文字起こしできます。確定字幕には Kanaria v1.0、ストリーミングの途中字幕には Nemotron 3.5 日本語を使います。途中字幕の既定遅延は 320 ms です。 [Parapper Browser（Hugging Face）](https://huggingface.co/spaces/Parakeet-Inc/parapper-browser)
+
+マイクや LAN 字幕連携を使うときは、Space の案内にあるリンクからアプリを直接開きます。
+
 ## 特徴
 
 Parapperは、配信やVRChatなど「同じPCで他のソフトと並行して動かす」場面で使いやすいことを目指しています。
@@ -31,11 +37,27 @@ Parapperは、配信やVRChatなど「同じPCで他のソフトと並行して�
 - **多言語対応**: 日本語、英語、その他ヨーロッパ系を含む多言語のASRに対応。UIも日本語/英語に対応しています。
 - **設定プリセットですぐ使える**: 日本語・英語の軽量字幕とストリーミング字幕、日本語の高精度字幕、日→英／英→日のローカル翻訳字幕から選んで始められます。
 
+日本語の初回プリセットは確定字幕に Kanaria を使い、軽量プリセット以外では Nemotron 3.5 日本語で途中字幕を表示します。日英双方向の翻訳字幕プリセットは CAT-Translate を使います。
+
 ## インストール
 
-[Releases](https://github.com/Parakeet-Inc/Parapper-ASR/releases)ページから最新のWindows x64向け`.msi`をダウンロードし、実行してください。
+### Windows
 
-ソースから実行する場合は[開発・配布手順](documents/developer/development-help.md)を参照してください。
+[Releases](https://github.com/Parakeet-Inc/Parapper-ASR/releases) ページに配布済みの Windows x64 向け `.msi` があります。ダウンロードして実行します。
+
+### Android
+
+Android 14（API 34）以降の arm64 端末向けに APK をビルドできます。アプリで開始したマイク認識は、別のアプリを開いている間も続けられます。 [Android APK のビルド手順](documents/developer/development-help.md#android-apkのローカルビルド)
+
+### macOS
+
+macOS 版はソースからビルドします。ゆかコネNEO 連携は Windows で利用できます。 [開発・配布手順](documents/developer/development-help.md)
+
+### v0.5.1 から v0.6.0 に更新する場合
+
+旧版の翻訳・読み上げマッピングでは、入力ソースが「未設定」になります。引き続き使う場合は、各マッピングの「入力ソース（STTプロファイル）」で対象のプロファイルか「すべての入力ソース」を選び、保存します。旧版の保存済みプリセットを適用した場合も同様です。
+
+旧版の入力ゲインが +20 dB を超えていた場合は、更新後に +20 dB になります。起動時に設定を読み込めない場合は、設定ファイルをバックアップし、警告を表示して既定設定で開きます。
 
 ## 主な機能
 
@@ -43,10 +65,11 @@ Parapperは、配信やVRChatなど、同じPCで他のソフトと並行して�
 
 - **ASR(音声認識)**: マイクやシステム音声をリアルタイムに文字起こしします。Nemotronを途中表示専用モデルとして組み合わせると、発話中も字幕を更新できます。
 - **VAD / Turn Detector**: 無音を使うSimple、日本語の文法境界を使うMorph、AIで発話完了を判断するNamoから区切り方を選べます。
-- **MT(翻訳)**: 日本語と英語の間をローカルモデルで翻訳するか、ゆかコネNEOの翻訳プラグインへ送信します。ローカル翻訳はOpenAI互換のlocalhost APIとして明示的に起動し、他のアプリから利用することもできます。
-- **TTS(読み上げ)**: 認識結果または翻訳結果を、ローカルTTSかゆかコネNEOの読み上げプラグインで再生します。ローカルTTSでは出力デバイス、音量、声と言語を設定できます。
+- **MT(翻訳)**: 日本語と英語の間をローカルモデルで翻訳するか、ゆかコネNEOの翻訳プラグインへ送信します。PC 版では翻訳する入力プロファイルと原文の言語を指定できます。ローカル翻訳はOpenAI互換のlocalhost APIとして明示的に起動し、他のアプリから利用することもできます。
+- **TTS(読み上げ)**: 認識結果または翻訳結果を、ローカルTTSかゆかコネNEOの読み上げプラグインで再生します。PC 版では入力プロファイルと読み上げ対象の言語を指定できます。ローカルTTSでは出力デバイス、音量、声と言語を設定できます。
 - **NC(ノイズキャンセリング)**: マイク環境のノイズを抑えてから認識します。
 - **外部連携**: ゆかコネNEOへ字幕を送信し、VRChatのミュート状態に合わせて送信を止められます。開発者向けには、HTTPによる認識event送信と、WebSocketによるPCM入力・認識event返却を提供します。
+- **LAN 字幕連携**: 同じ LAN 上のブラウザ版や Android 版の字幕を PC 版で受信できます。PC 版で接続用 QR コードを発行します。 [接続手順](documents/developer/browser-release.md#pcへ字幕を送る)
 - **プリセットとログ**: 組み込みプリセットに加えて現在の設定を名前付きで保存できます。認識履歴のCSV保存や、認識に使った音声の確認にも対応します。
 
 詳しい画面操作、モデル選択、ゆかコネNEO・VRChat連携は[使い方](documents/how-to-use.md)を参照してください。
@@ -75,6 +98,8 @@ Parapperは、配信やVRChatなど、同じPCで他のソフトと並行して�
 ## ライセンス
 
 - [Parapper](./LICENSE): MIT
+- [Kanaria v1.0](https://huggingface.co/Parakeet-Inc/kanaria): Apache-2.0
+- [Nemotron 3.5 ASR Streaming Japanese v0.1](https://huggingface.co/Parakeet-Inc/nemotron-3.5-asr-streaming-japanese): OpenMDW-1.1
 - [ReazonSpeech K2 v2](https://huggingface.co/reazon-research/reazonspeech-k2-v2): Apache-2.0
 - [Parapper NeMo Parakeet TDT CTC 0.6B Ja ONNX](https://huggingface.co/nadare/parakeet-tdt_ctc-0.6b-ja-onnx-dynamic-int8): CC-BY-4.0。元モデルは[NVIDIA Parakeet TDT CTC 0.6B Ja](https://huggingface.co/nvidia/parakeet-tdt_ctc-0.6b-ja)で、ONNX再エクスポート・エンコーダ共有化・一部重みの量子化を行っています
 - [NeMo Parakeet TDT 0.6B v2 int8](https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8): CC-BY-4.0

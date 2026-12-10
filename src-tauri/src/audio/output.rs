@@ -8,10 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use cpal::{
-    FromSample, Sample, SizedSample,
-    traits::{DeviceTrait, StreamTrait},
-};
+use cpal::{FromSample, Sample, SizedSample, traits::StreamTrait};
 
 const MIN_TTS_GAIN: f32 = 0.1;
 const MAX_TTS_GAIN: f32 = 10.0;
@@ -29,7 +26,7 @@ pub fn play_mono_samples(
     let sample_rate = u32::try_from(sample_rate).context("TTS sample rate must be positive")?;
     let device =
         super::device::selected_output_device_by_id(output_device_host, output_device_id)?.device;
-    let supported_config = device.default_output_config()?;
+    let supported_config = super::platform_stream::output_config(&device)?;
     let output_sample_rate = supported_config.sample_rate();
     let channels = usize::from(supported_config.channels()).max(1);
     let stream_config = supported_config.config();
@@ -77,26 +74,20 @@ where
     T: Sample + SizedSample + FromSample<f32>,
 {
     let mut sent_done = false;
-    device
-        .build_output_stream(
-            config,
-            move |data: &mut [T], _| {
-                for frame in data.chunks_mut(channels) {
-                    let index = cursor.fetch_add(1, Ordering::Relaxed);
-                    let sample = samples.get(index).copied().unwrap_or_default();
-                    for output in frame {
-                        *output = T::from_sample(sample);
-                    }
-                }
-                if !sent_done && cursor.load(Ordering::Relaxed) >= samples.len() {
-                    sent_done = true;
-                    let _ = done_sender.try_send(());
-                }
-            },
-            |err| log::warn!("TTS output stream error: {err}"),
-            None,
-        )
-        .context("Failed to build TTS output stream")
+    super::platform_stream::output(device, config, move |data: &mut [T]| {
+        for frame in data.chunks_mut(channels) {
+            let index = cursor.fetch_add(1, Ordering::Relaxed);
+            let sample = samples.get(index).copied().unwrap_or_default();
+            for output in frame {
+                *output = T::from_sample(sample);
+            }
+        }
+        if !sent_done && cursor.load(Ordering::Relaxed) >= samples.len() {
+            sent_done = true;
+            let _ = done_sender.try_send(());
+        }
+    })
+    .context("Failed to build TTS output stream")
 }
 
 fn scale_samples(samples: &[f32], volume: f32) -> Vec<f32> {

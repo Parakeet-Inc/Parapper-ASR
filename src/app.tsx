@@ -1,37 +1,46 @@
-import { Group, Select, Stack, Text, Title } from "@mantine/core";
+import { Group, Stack, Text } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 
+import { useAppState } from "./application/app-state/use-app-state";
+import { configWithDeveloperConnectionEnabled } from "./application/config-state/developer-connection";
+import { useConfigPresets } from "./application/config-state/use-config-presets";
+import { useConfigState } from "./application/config-state/use-config-state";
 import type {
   FrontendCapabilities,
   FrontendServices,
 } from "./application/frontend-services";
-import { OnboardingModal } from "./components/onboarding-modal";
-import { RuntimePanel } from "./components/runtime-panel";
-import { SettingsPanel } from "./components/settings-panel";
-import { StatusBadges } from "./components/status-badges";
-import { TranslationSidePanel } from "./components/translation-side-panel";
-import { useAppState } from "./hooks/use-app-state";
-import { useConfigState } from "./hooks/use-config-state";
-import { useSttProfileSelection } from "./hooks/use-stt-profile-selection";
-import { availableLanguages, normalizeLanguage } from "./i18n";
-import { configWithDeveloperConnectionEnabled } from "./lib/developer-connection";
-import { zeroMinHeight } from "./lib/layout-styles";
 import {
+  addLanSttProfile,
   addSttProfile,
   deleteSttProfile,
   effectiveSttProfiles,
   setSttProfileEnabled,
   updateSttProfile,
-} from "./lib/stt-profiles";
-import { notificationColor } from "./lib/theme";
-import type { ConfigPreset, ParapperConfig } from "./lib/types";
+} from "./application/stt-profiles/stt-profiles";
+import { useSttProfileSelection } from "./application/stt-profiles/use-stt-profile-selection";
+import type { ParapperConfig } from "./application/types";
+import { AppHeader } from "./components/app/app-header";
+import { LanCaptionReceiver } from "./components/lan-caption/lan-caption-receiver";
+import { LanCaptionSender } from "./components/lan-caption/lan-caption-sender";
+import {
+  LanConnectionPanel,
+  type LanCaptionClient,
+} from "./components/lan-caption/lan-connection-panel";
+import { RuntimePanel } from "./components/runtime/runtime-panel";
+import { TranslationSidePanel } from "./components/runtime/translation-side-panel";
+import { OnboardingModal } from "./components/settings/model-assets/onboarding-modal";
+import { SettingsPanel } from "./components/settings/settings-panel";
+import { zeroMinHeight } from "./components/ui/layout-styles";
+import { notificationColor } from "./components/ui/theme";
+import { availableLanguages, normalizeLanguage } from "./i18n";
 
 export const App: React.FC<{
   services: FrontendServices;
   capabilities: FrontendCapabilities;
-}> = ({ services, capabilities }) => {
+  captionClient?: LanCaptionClient;
+}> = ({ services, capabilities, captionClient }) => {
   const { i18n, t } = useTranslation();
   const {
     config,
@@ -40,9 +49,9 @@ export const App: React.FC<{
     configRef,
     updateConfig,
     replaceConfig,
+    waitForConfigSave,
     resetConfig: resetConfigInner,
   } = useConfigState(services.config, t);
-  const [configPresets, setConfigPresets] = useState<ConfigPreset[]>([]);
   const {
     runtime,
     model,
@@ -60,8 +69,12 @@ export const App: React.FC<{
     refreshAudioDevices,
     downloadSelectedModels,
     downloadLocalTranslationModel,
+    deleteStoredBrowserModels,
+    selectBrowserMode,
+    browserDownload,
     startRecognition,
     stopRecognition,
+    openMicrophonePermissionSettings,
     stopSpeech,
     ensureLoopbackPermission,
   } = useAppState({
@@ -76,6 +89,16 @@ export const App: React.FC<{
   const sttProfiles = config ? effectiveSttProfiles(config) : [];
   const { selectedProfileId, selectProfile } =
     useSttProfileSelection(sttProfiles);
+  const openCaptionConnection = captionClient?.openConnection;
+  useEffect(() => {
+    if (openCaptionConnection) {
+      setUi((current) => ({
+        ...current,
+        settingsOpen: true,
+        settingsTab: "lan-connection",
+      }));
+    }
+  }, [openCaptionConnection, setUi]);
 
   const languageOptions = useMemo(
     () =>
@@ -89,19 +112,12 @@ export const App: React.FC<{
   const currentLanguage = normalizeLanguage(
     i18n.resolvedLanguage ?? i18n.language,
   );
+  const changeLanguage = (language: string) => {
+    void i18n.changeLanguage(normalizeLanguage(language));
+  };
   const dateTimeLocale = currentLanguage === "en" ? "en-US" : "ja-JP";
-  useEffect(() => {
-    void services.presets
-      .list()
-      .then(setConfigPresets)
-      .catch((error) => {
-        notifications.show({
-          title: t("notifications.configPresetsLoadFailed.title"),
-          message: String(error),
-          color: notificationColor.error,
-        });
-      });
-  }, [services.presets, t]);
+  const { configPresets, saveConfigPreset, deleteConfigPreset } =
+    useConfigPresets(services.presets, t);
 
   if (!config) {
     return (
@@ -110,18 +126,6 @@ export const App: React.FC<{
       </Stack>
     );
   }
-
-  const saveConfigPreset = async (name: string) => {
-    const presets = await services.presets.save(name, config);
-    setConfigPresets(presets);
-    return presets;
-  };
-
-  const deleteConfigPreset = async (name: string) => {
-    const presets = await services.presets.delete(name);
-    setConfigPresets(presets);
-    return presets;
-  };
 
   const applyPresetAndDownloadModels = async (presetConfig: ParapperConfig) => {
     replaceConfig(presetConfig);
@@ -139,8 +143,23 @@ export const App: React.FC<{
       model.status?.tts.some((status) => !status.installed) === true ||
       model.status?.local_translation?.installed === false ||
       model.status?.noise_cancellation?.installed === false);
-  const canStartRecognition = !modelsMissing;
+  const canStartRecognition =
+    !modelsMissing && (!capabilities.browser || model.status !== null);
   const runtimeLocked = runtime.running || runtime.starting;
+  const lanReceiver =
+    !capabilities.mobile && capabilities.externalConnectionProbe
+      ? services.lanCaptionReceiver
+      : undefined;
+  const selectedProfile = sttProfiles.find(
+    ({ id }) => id === selectedProfileId,
+  );
+  const addLanProfile = () => {
+    if (!lanReceiver || runtimeLocked) return;
+    const nextConfig = addLanSttProfile(config);
+    const added = effectiveSttProfiles(nextConfig).at(-1);
+    replaceConfig(nextConfig);
+    if (added) selectProfile(added.id);
+  };
   const updateProfile = (
     profileId: string,
     update: (
@@ -148,7 +167,7 @@ export const App: React.FC<{
     ) => (typeof sttProfiles)[number],
   ) => replaceConfig((current) => updateSttProfile(current, profileId, update));
   const addProfile = () => {
-    if (runtimeLocked || !selectedProfileId) return;
+    if (capabilities.mobile || runtimeLocked || !selectedProfileId) return;
     const nextConfig = addSttProfile(
       config,
       selectedProfileId,
@@ -179,42 +198,29 @@ export const App: React.FC<{
   };
 
   return (
-    <Stack w="100vw" h="100vh" p="lg" gap="md">
-      <Group
-        align="center"
-        wrap="nowrap"
-        style={{
-          display: "grid",
-          gridTemplateColumns: "1fr auto 1fr",
-          alignItems: "center",
-        }}
-      >
-        <Stack gap={2}>
-          <Title order={2}>Parapper</Title>
-        </Stack>
-        <Group gap="xs" wrap="nowrap">
-          <Text size="sm" fw={500}>
-            language
-          </Text>
-          <Select
-            aria-label="language"
-            data={languageOptions}
-            value={currentLanguage}
-            allowDeselect={false}
-            size="xs"
-            w={120}
-            onChange={(value) => {
-              if (value) {
-                void i18n.changeLanguage(normalizeLanguage(value));
-              }
-            }}
-          />
-        </Group>
-        <StatusBadges
+    <Stack
+      data-parapper-app={capabilities.mobile ? "mobile" : "desktop"}
+      w="100%"
+      h={capabilities.mobile ? "100dvh" : "100vh"}
+      p={capabilities.mobile ? 0 : "lg"}
+      gap="md"
+      style={
+        capabilities.mobile
+          ? {
+              overflow: "hidden",
+            }
+          : undefined
+      }
+    >
+      {!capabilities.mobile && (
+        <AppHeader
+          languageOptions={languageOptions}
+          currentLanguage={currentLanguage}
+          onLanguageChange={changeLanguage}
           runtime={runtime}
           nativeConnectionsAvailable={capabilities.externalConnectionProbe}
         />
-      </Group>
+      )}
 
       <OnboardingModal
         onboarding={onboarding}
@@ -228,17 +234,20 @@ export const App: React.FC<{
         }
         onBack={() => setOnboarding((current) => ({ ...current, step: 0 }))}
         onNext={() => setOnboarding((current) => ({ ...current, step: 1 }))}
-        onLanguageChange={(language) =>
-          void i18n.changeLanguage(normalizeLanguage(language))
-        }
+        onLanguageChange={changeLanguage}
         onApplyPresetAndDownload={applyPresetAndDownloadModels}
       />
 
       <Group
         align="stretch"
         wrap="nowrap"
-        gap="md"
-        style={{ flex: 1, ...zeroMinHeight, overflow: "hidden" }}
+        gap={capabilities.mobile ? 0 : "md"}
+        style={{
+          flex: 1,
+          ...zeroMinHeight,
+          overflow: "hidden",
+          flexDirection: capabilities.mobile ? "column" : "row",
+        }}
       >
         <SettingsPanel
           config={config}
@@ -259,21 +268,53 @@ export const App: React.FC<{
           inputAudioDevices={inputAudioDevices}
           refreshingAudioDevices={refreshingAudioDevices}
           onSettingsOpenChange={(settingsOpen) =>
-            setUi((current) => ({ ...current, settingsOpen }))
+            setUi((current) => ({
+              ...current,
+              settingsOpen,
+              settingsTab:
+                capabilities.mobile && settingsOpen
+                  ? null
+                  : current.settingsTab,
+            }))
           }
           onSettingsTabChange={(settingsTab) =>
             setUi((current) => ({ ...current, settingsTab }))
           }
           onUpdateConfig={updateConfig}
+          browserModels={services.models.browser}
+          lanCaptionConnected={Boolean(captionClient?.disconnect)}
+          onSelectBrowserMode={selectBrowserMode}
+          onDeleteStoredBrowserModels={deleteStoredBrowserModels}
+          browserDownload={browserDownload}
           onSuggestHotwordReadings={services.hotwordReadings.suggest}
           onDownloadSelectedModels={() => void downloadSelectedModels()}
           onDownloadLocalTranslationModel={downloadLocalTranslationModel}
           onResetConfig={resetConfigInner}
-          onSaveConfigPreset={saveConfigPreset}
+          onSaveConfigPreset={(name) => saveConfigPreset(name, config)}
           onDeleteConfigPreset={deleteConfigPreset}
           onApplyConfigPreset={replaceConfig}
           onSelectSttProfile={selectProfile}
           onAddSttProfile={addProfile}
+          onAddLanSttProfile={lanReceiver ? addLanProfile : undefined}
+          lanInput={
+            lanReceiver &&
+            selectedProfile?.input.kind === "lan_caption" && (
+              <LanCaptionReceiver
+                key={selectedProfile.id}
+                receiver={lanReceiver}
+                profileId={selectedProfile.id}
+                enabled={selectedProfile.enabled}
+                waitForConfigSave={waitForConfigSave}
+              />
+            )
+          }
+          lanConnection={
+            captionClient ? (
+              <LanConnectionPanel client={captionClient} />
+            ) : services.lanCaptionSender ? (
+              <LanCaptionSender sender={services.lanCaptionSender} />
+            ) : undefined
+          }
           onDeleteSttProfile={removeProfile}
           onUpdateSttProfile={updateProfile}
           onSetSttProfileEnabled={setProfileEnabled}
@@ -295,74 +336,117 @@ export const App: React.FC<{
           onLoadRustLicenses={services.system.loadRustLicenses}
         />
 
-        <RuntimePanel
-          config={config}
-          profiles={sttProfiles}
-          recognizedTexts={recognizedTexts}
-          runtime={runtime}
-          translationPanel={
-            config.translation_enabled ? (
-              <TranslationSidePanel
-                config={config}
-                recognizedTexts={recognizedTexts}
-                translatedTexts={translatedTexts}
-                profiles={sttProfiles}
-              />
-            ) : null
-          }
-          dateTimeLocale={dateTimeLocale}
-          canStartRecognition={canStartRecognition}
-          downloadingModels={model.downloading}
-          fileExportAvailable={capabilities.fileExport}
-          recognitionControlAvailable={capabilities.recognitionControl}
-          speechControlAvailable={capabilities.speechControl}
-          canClearLogs={
-            recognizedTexts.length > 0 || translatedTexts.length > 0
-          }
-          onClearRecognizedTexts={() => {
-            setRecognizedTexts([]);
-            setTranslatedTexts([]);
-          }}
-          onSetProfileVolume={(profileId, volumePercent) =>
-            updateProfile(profileId, (profile) => ({
-              ...profile,
-              input: { ...profile.input, volume_percent: volumePercent },
-            }))
-          }
-          onToggleProfileMute={(profileId) => {
-            const profile = sttProfiles.find(
-              (candidate) => candidate.id === profileId,
-            );
-            if (profile) {
-              updateProfile(profileId, (current) => ({
+        {(!capabilities.mobile || !ui.settingsOpen) && (
+          <RuntimePanel
+            translatedTexts={translatedTexts}
+            inputAudioDevices={inputAudioDevices}
+            localAudioDevicesAvailable={capabilities.localAudioDevices}
+            refreshingAudioDevices={refreshingAudioDevices}
+            onRefreshAudioDevices={
+              capabilities.localAudioDevices
+                ? () => void refreshAudioDevices()
+                : undefined
+            }
+            onOpenSettings={() =>
+              setUi((current) => ({
                 ...current,
-                input: { ...current.input, muted: !current.input.muted },
+                settingsOpen: true,
+                settingsTab: null,
+              }))
+            }
+            onSelectMicrophone={(value) => {
+              if (runtimeLocked || !sttProfiles[0]) return;
+              const device = inputAudioDevices.find(
+                (candidate) =>
+                  `${candidate.host}\u0000${candidate.id}` === value,
+              );
+              updateProfile(sttProfiles[0].id, (profile) => ({
+                ...profile,
+                input: {
+                  ...profile.input,
+                  device_host: device?.host ?? null,
+                  device_id: device?.id ?? null,
+                  device_name: device?.display_name ?? null,
+                },
               }));
+            }}
+            mobile={capabilities.mobile}
+            config={config}
+            profiles={sttProfiles}
+            recognizedTexts={recognizedTexts}
+            runtime={runtime}
+            translationPanel={
+              config.translation_enabled ? (
+                <TranslationSidePanel
+                  config={config}
+                  recognizedTexts={recognizedTexts}
+                  translatedTexts={translatedTexts}
+                  profiles={sttProfiles}
+                />
+              ) : null
             }
-          }}
-          onOpenModelDownload={() => {
-            setUi((current) => ({
-              ...current,
-              settingsOpen: true,
-              settingsTab: "downloads",
-            }));
-            if (!model.downloading) {
-              void downloadSelectedModels();
+            dateTimeLocale={dateTimeLocale}
+            canStartRecognition={canStartRecognition}
+            canCancelRecognitionStart={capabilities.browser}
+            downloadingModels={model.downloading}
+            fileExportAvailable={capabilities.fileExport}
+            recognitionControlAvailable={capabilities.recognitionControl}
+            speechControlAvailable={capabilities.speechControl}
+            canClearLogs={
+              recognizedTexts.length > 0 || translatedTexts.length > 0
             }
-          }}
-          onStartRecognition={startRecognition}
-          onStopRecognition={stopRecognition}
-          onStopSpeech={() => stopSpeech(config.ync_plugin_port)}
-          onSaveRecognitionCsv={(defaultFileName, content) =>
-            services.system.saveRecognitionCsv({ defaultFileName, content })
-          }
-          onSaveAsrInputWav={(defaultFileName, content) =>
-            services.system.saveAsrInputWav({ defaultFileName, content })
-          }
-          onPlayAudio={(samples, sampleRate) =>
-            services.system.playAudio(samples, sampleRate)
-          }
-        />
+            onClearRecognizedTexts={() => {
+              setRecognizedTexts([]);
+              setTranslatedTexts([]);
+            }}
+            onSetProfileVolume={(profileId, volumeDb) =>
+              updateProfile(profileId, (profile) => ({
+                ...profile,
+                input: { ...profile.input, volume_db: volumeDb },
+              }))
+            }
+            onToggleProfileMute={(profileId) => {
+              const profile = sttProfiles.find(
+                (candidate) => candidate.id === profileId,
+              );
+              if (profile) {
+                updateProfile(profileId, (current) => ({
+                  ...current,
+                  input: { ...current.input, muted: !current.input.muted },
+                }));
+              }
+            }}
+            onOpenModelDownload={() => {
+              setUi((current) => ({
+                ...current,
+                settingsOpen: true,
+                settingsTab: "downloads",
+              }));
+              if (!capabilities.browser && !model.downloading) {
+                void downloadSelectedModels();
+              }
+            }}
+            onStartRecognition={
+              capabilities.browser
+                ? () => startRecognition(waitForConfigSave)
+                : startRecognition
+            }
+            onStopRecognition={stopRecognition}
+            onOpenMicrophonePermissionSettings={
+              openMicrophonePermissionSettings
+            }
+            onStopSpeech={() => stopSpeech(config.ync_plugin_port)}
+            onSaveRecognitionCsv={(defaultFileName, content) =>
+              services.system.saveRecognitionCsv({ defaultFileName, content })
+            }
+            onSaveAsrInputWav={(defaultFileName, content) =>
+              services.system.saveAsrInputWav({ defaultFileName, content })
+            }
+            onPlayAudio={(samples, sampleRate) =>
+              services.system.playAudio(samples, sampleRate)
+            }
+          />
+        )}
       </Group>
     </Stack>
   );

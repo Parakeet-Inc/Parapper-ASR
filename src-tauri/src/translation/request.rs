@@ -1,10 +1,12 @@
+use parapper_stt_engine::trim_continuation_marker;
+
 use crate::{
     config::{AsrLanguage, AsrModel, DeliveryRouteSnapshot, ParapperConfig, TranslationBackend},
     delivery::{
         RecognitionSourceMeta, RecognizedTextOutput,
         common::{
-            TranslationTarget, text_format::trim_continuation_marker,
-            timing::translation_timing_allows_output, translation_targets_for_mappings,
+            TranslationTarget, timing::translation_timing_allows_output,
+            translation_targets_for_mappings,
         },
     },
     recognition::events::RecognizedTextUpdateMode,
@@ -16,6 +18,7 @@ pub(crate) struct TranslationRequest {
     pub(super) source_recognition_id: String,
     pub(super) source_meta: RecognitionSourceMeta,
     pub(super) source_asr_model: AsrModel,
+    pub(super) source_asr_model_id: String,
     pub(super) source_language: AsrLanguage,
     pub(super) source_text: String,
     pub(super) source_detected_language: Option<String>,
@@ -98,14 +101,14 @@ pub(crate) fn build_translation_request_with_route(
 
     let targets = translation_targets_for_mappings(
         &translation_mappings,
-        output.source_asr_model,
+        config.mapping_source_id(source_meta.identity.source_id.as_str()),
         output.source_language,
         output.detected_language.as_deref(),
     );
     if targets.is_empty() {
-        log::warn!(
-            "Translation is enabled for {recognized_text_id}, but no translation mappings match source_asr_model={:?}",
-            output.source_asr_model
+        log::debug!(
+            "Translation is enabled for {recognized_text_id}, but no translation mappings match source_id={:?}",
+            source_meta.identity.source_id
         );
         return None;
     }
@@ -116,6 +119,7 @@ pub(crate) fn build_translation_request_with_route(
         source_recognition_id: recognized_text_id.to_string(),
         source_meta,
         source_asr_model: output.source_asr_model,
+        source_asr_model_id: crate::delivery::router::source_asr_model_id(output),
         source_language: output.source_language,
         source_text: text,
         source_detected_language: output.detected_language.clone(),

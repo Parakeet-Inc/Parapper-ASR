@@ -6,7 +6,7 @@ use rubato::{
     audioadapter::{Adapter, AdapterMut},
 };
 
-const DEFAULT_VAD_INTERVAL_MS: u32 = 32;
+use parapper_models::vad::SILERO;
 
 pub(crate) struct MonoFastFixedInResampler {
     inner: MonoFastFixedInResamplerInner,
@@ -82,11 +82,8 @@ impl MonoFastFixedInResampler {
     }
 }
 
-pub(crate) fn validated_vad_interval_ms(value: u32) -> u32 {
-    match value {
-        32 => value,
-        _ => DEFAULT_VAD_INTERVAL_MS,
-    }
+pub(crate) fn validated_vad_interval_ms(_value: u32) -> u32 {
+    SILERO.chunk_millis()
 }
 
 fn frames_for_millis(sample_rate: u32, millis: u32) -> usize {

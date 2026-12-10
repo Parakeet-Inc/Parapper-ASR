@@ -123,5 +123,5 @@ sequenceDiagram
 - ASR実行policy: `crates/parapper-stt-engine/src/asr.rs`
 - request planning/reduction/preprocessing: `crates/parapper-stt-engine/src/transcription/`
 - Turn lifecycle: `crates/parapper-stt-engine/src/turn/`
-- desktop composition/worker: `src-tauri/src/recognition/session.rs`と`asr_worker.rs`
-- desktop入出力: `src-tauri/src/recognition/input.rs`と`output_sink.rs`
+- desktop composition/worker: `src-tauri/src/recognition/session.rs`と`src-tauri/src/recognition/asr_worker/`
+- desktop入出力: `src-tauri/src/recognition/input/`、`src-tauri/src/recognition/output_sink.rs`
